@@ -2,7 +2,7 @@
 html{-webkit-text-size-adjust:100%}
 body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
  background:linear-gradient(160deg,#071a2e,#0b2e4f 55%,#07332b);color:#fff;min-height:100vh}
-.phone{max-width:430px;margin:0 auto;padding:calc(14px + env(safe-area-inset-top)) 16px 118px}
+.phone{max-width:430px;margin:0 auto;padding:calc(14px + env(safe-area-inset-top)) 16px calc(156px + env(safe-area-inset-bottom))}
 header{display:flex;justify-content:space-between;align-items:center;margin:4px 2px 12px}
 .logo{font-size:24px;font-weight:800;letter-spacing:-.5px}.logo span{color:#2ee6a8}
 .badge{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.18);padding:6px 10px;border-radius:999px;font-size:12px}
@@ -67,3 +67,14 @@ nav .ic{display:block;font-size:19px;margin-bottom:2px}
 .setup-intro{font-size:15px;line-height:1.55;opacity:.95}
 .kv{display:flex;justify-content:space-between;padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.10);font-size:14px}
 .kv:last-child{border-bottom:none}
+html{scroll-padding-bottom:calc(132px + env(safe-area-inset-bottom))}
+input,select,button.cta,.card{scroll-margin-bottom:calc(124px + env(safe-area-inset-bottom))}
+.calc-detail{margin-top:14px;background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.28);
+ border-radius:14px;padding:11px 13px;font-size:13.5px;line-height:1.55;font-weight:650;word-break:break-word}
+button.mini{font:inherit;color:#fff;text-align:left;cursor:pointer;width:100%}
+button.mini .v{display:block}
+button.mini:active{transform:scale(.985)}
+.edit-hint{font-size:12px;font-weight:800;color:#2ee6a8;white-space:nowrap}
+.card.recap{border-color:rgba(46,230,168,.45)}
+.card.recap .kv b{text-align:right}
+.warn-text{color:#ffb340;font-weight:750;font-size:14px;line-height:1.5;margin:10px 0 0}

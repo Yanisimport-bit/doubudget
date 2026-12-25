@@ -1,7 +1,7 @@
 'use strict';
-/* DouBudget v1.0.0 — budget par période de paie, 166 devises, données 100 % locales.
+/* DouBudget v1.0.1 — budget par période de paie, 166 devises, données 100 % locales.
    Aucun compte, aucune publicité, aucune connexion bancaire. */
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 const STORE_KEY = 'doubudget.v1';
 const AFRICA = ['DZD','MAD','TND','LYD','EGP','MRU','XOF','XAF','NGN','GHS','KES','ETB','ZAR','AOA','BWP','BIF','CVE','KMF','CDF','DJF','ERN','GMD','GNF','LSL','LRD','MGA','MWK','MUR','MZN','NAD','RWF','STN','SCR','SLE','SOS','SSP','SDG','SZL','TZS','UGX','ZMW','ZWG'];
 const COUNTRIES = {DZD:'Algérie',MAD:'Maroc',TND:'Tunisie',LYD:'Libye',EGP:'Égypte',MRU:'Mauritanie',
@@ -111,6 +111,16 @@ function budgetSummary(){
   return {spent, fixed, left, perDay, forecast, period:p};
 }
 
+/* Détail du calcul en toutes lettres, dans la devise d'affichage.
+   Ex. « 1 200 € de paie − 100 € d'épargne − 300 € de charges − 50 € dépensé = 750 € » */
+function calcDetailText(sum){
+  sum = sum || budgetSummary();
+  return fmtBudget(state.settings.income||0) + ' de paie − ' +
+    fmtBudget(state.settings.savings||0) + ' d’épargne − ' +
+    fmtBudget(sum.fixed) + ' de charges − ' +
+    fmtBudget(sum.spent) + ' dépensé = ' + fmtBudget(sum.left);
+}
+
 /* ---------- Taux en ligne ---------- */
 function refreshRates(){
   const ctrl = ('AbortController' in window) ? new AbortController() : null;
@@ -198,10 +208,45 @@ function setupHtml(){
   '<h3>Tes enveloppes par période (modifiable ensuite)</h3><div class="card">' +
   SETUP_ENVS.map((n,i)=>'<label class="flabel">'+n+'</label><input type="number" inputmode="decimal" placeholder="0" id="suEnv'+i+'">').join('') +
   '</div>' +
-  '<button class="cta" id="suStart">Commencer</button>' +
+  '<h3>Vérifie bien tes montants</h3><div class="card recap" id="suRecap"></div>' +
+  '<button class="cta" id="suStart">C’est juste, commencer</button>' +
   '<p class="note">Tu pourras tout modifier ensuite dans Réglages, Enveloppes et Prélèvements.</p>';
 }
+function setupValues(){
+  const period = Math.max(1, Math.round(num(document.getElementById('suPeriod').value)) || 14);
+  const monthly = SETUP_BILLS.reduce((a,_,i)=>a+Math.max(0,num(document.getElementById('suBill'+i).value)),0);
+  const envTotal = SETUP_ENVS.reduce((a,_,i)=>a+Math.max(0,num(document.getElementById('suEnv'+i).value)),0);
+  return {cur:document.getElementById('suCur').value,
+    income:num(document.getElementById('suIncome').value), period,
+    next:document.getElementById('suNext').value,
+    savings:Math.max(0,num(document.getElementById('suSavings').value)),
+    monthly, envTotal, fixedPerPeriod: monthly*12*period/365};
+}
+function updateSetupRecap(){
+  const v = setupValues();
+  const f = a => fmtCur(a, v.cur);
+  const left = v.income - v.savings - v.fixedPerPeriod;
+  const nextStr = v.next ? new Date(v.next+'T00:00:00').toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long'}) : '—';
+  document.getElementById('suRecap').innerHTML =
+    '<div class="kv"><span>Paie</span><b>'+f(v.income)+' tous les '+v.period+' jours</b></div>' +
+    '<div class="kv"><span>Prochaine paie</span><b>'+nextStr+'</b></div>' +
+    '<div class="kv"><span>Épargne protégée</span><b>'+f(v.savings)+' par période</b></div>' +
+    '<div class="kv"><span>Charges fixes</span><b>'+f(v.monthly)+' / mois</b></div>' +
+    '<div class="kv"><span>Part des charges par période</span><b>'+f(v.fixedPerPeriod)+'</b></div>' +
+    (v.envTotal>0 ? '<div class="kv"><span>Total des enveloppes</span><b>'+f(v.envTotal)+' par période</b></div>' : '') +
+    '<div class="kv"><span>Reste estimé par période</span><b>'+f(left)+'</b></div>' +
+    '<div class="kv"><span>Soit par jour</span><b>'+f(left/v.period)+'</b></div>' +
+    '<p class="muted" style="margin:10px 0 0">Relis bien chaque montant : une faute de frappe ' +
+    '(par exemple un chiffre en trop sur la paie) fausserait tout le budget. ' +
+    'Tu pourras quand même tout corriger ensuite dans Réglages.</p>' +
+    (v.income>0 && left<0 ? '<p class="warn-text">Attention : avec ces montants, les charges et l’épargne dépassent la paie.</p>' : '');
+}
 function bindSetup(){
+  document.querySelectorAll('#main input, #main select').forEach(el => {
+    el.addEventListener('input', updateSetupRecap);
+    el.addEventListener('change', updateSetupRecap);
+  });
+  updateSetupRecap();
   document.getElementById('suStart').onclick = () => {
     const income = num(document.getElementById('suIncome').value);
     if(income <= 0){ toast('Entre le montant de ta paie pour commencer'); return; }
@@ -226,9 +271,13 @@ function homeHtml(){
     '<div class="label">Tu peux dépenser, par jour</div>' +
     '<div class="big">'+fmtBudget(sum.perDay)+'</div>' +
     '<div class="sub">Il reste <b>'+fmtBudget(sum.left)+'</b> pour '+p.daysLeft+' jour'+(p.daysLeft>1?'s':'')+
-    ', jusqu’à ta prochaine paie ('+nextStr+'). Charges fixes et épargne déjà mises de côté.</div></div>' +
+    ', jusqu’à ta prochaine paie ('+nextStr+'). Charges fixes et épargne déjà mises de côté.</div>' +
+    '<div class="calc-detail">'+esc(calcDetailText(sum))+'</div></div>' +
   '<div class="grid">' +
-    '<div class="mini"><div class="label">Paie · '+p.periodDays+' jours</div><div class="v">'+fmtBudget(s.income)+'</div></div>' +
+    '<button type="button" class="mini tappable" id="payCard" aria-label="Modifier le montant de la paie">' +
+      '<span class="row"><span class="label">Paie · '+p.periodDays+' jours</span>' +
+      '<span class="edit-hint">Modifier ›</span></span>' +
+      '<span class="v">'+fmtBudget(s.income)+'</span></button>' +
     '<div class="mini"><div class="label">Épargne protégée</div><div class="v">'+fmtBudget(s.savings)+'</div></div>' +
     '<div class="mini"><div class="label">Charges fixes / période</div><div class="v">'+fmtBudget(sum.fixed)+'</div>' +
       '<div class="muted">'+fmtBudget(monthlyBillsTotal())+' par mois</div></div>' +
@@ -268,6 +317,11 @@ function readExpenseForm(prefix){
   return {amount, currency, envelopeId, date, note, converted: toBudget(amount, currency)};
 }
 function bindHome(){
+  document.getElementById('payCard').onclick = () => {
+    tab = 'set'; render(); window.scrollTo({top:0});
+    const income = document.getElementById('setIncome');
+    if(income){ income.focus(); income.select(); }
+  };
   document.getElementById('simBtn').onclick = () => {
     const a = num(document.getElementById('simAmount').value);
     if(a <= 0){ toast('Entre le prix de l’achat'); return; }
@@ -586,6 +640,7 @@ function bindSet(){
 }
 
 /* ---------- Démarrage : affichage immédiat, taux ensuite ---------- */
+document.getElementById('versionBadge').textContent = 'v' + APP_VERSION;
 document.getElementById('sheetClose').onclick = closeSheet;
 document.getElementById('sheet').addEventListener('click', e => { if(e.target.id==='sheet') closeSheet(); });
 document.getElementById('curSearch').addEventListener('input', renderCurrencies);
@@ -595,5 +650,5 @@ if('serviceWorker' in navigator && /^https?:$/.test(location.protocol)){
   navigator.serviceWorker.register('sw.js').catch(()=>{});
 }
 /* Exposé pour les tests automatisés (aucune donnée personnelle). */
-window.DouBudget = {convert, budgetSummary, periodInfo, billsPerPeriod, monthlyBillsTotal,
+window.DouBudget = {convert, budgetSummary, periodInfo, billsPerPeriod, monthlyBillsTotal, calcDetailText,
   get rates(){ return rates; }, get state(){ return state; }, version: APP_VERSION};
