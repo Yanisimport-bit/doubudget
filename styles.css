@@ -86,3 +86,8 @@ button.mini:active{transform:scale(.985)}
 .add-row select,.add-row input{margin:0;min-width:0}
 .add-row button{height:48px;white-space:nowrap}
 a.link-btn{display:block;text-align:center;text-decoration:none}
+.card.update-banner{border-color:rgba(46,230,168,.65);background:rgba(46,230,168,.14)}
+.update-title{font-size:19px;font-weight:850;margin:4px 0 2px}
+.lock-card{margin-top:36px}
+.lock-icon{font-size:44px;text-align:center}
+button.cta:disabled{opacity:.55}

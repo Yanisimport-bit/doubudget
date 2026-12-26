@@ -1,7 +1,7 @@
 'use strict';
-/* DouBudget v1.1.0 — budget par période de paie, 166 devises, données 100 % locales.
+/* DouBudget v1.2.0 — budget par période de paie, 166 devises, données 100 % locales.
    Aucun compte, aucune publicité, aucune connexion bancaire. */
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const STORE_KEY = 'doubudget.v1';
 const AFRICA = ['DZD','MAD','TND','LYD','EGP','MRU','XOF','XAF','NGN','GHS','KES','ETB','ZAR','AOA','BWP','BIF','CVE','KMF','CDF','DJF','ERN','GMD','GNF','LSL','LRD','MGA','MWK','MUR','MZN','NAD','RWF','STN','SCR','SLE','SOS','SSP','SDG','SZL','TZS','UGX','ZMW','ZWG'];
 const COUNTRIES = {DZD:'Algérie',MAD:'Maroc',TND:'Tunisie',LYD:'Libye',EGP:'Égypte',MRU:'Mauritanie',
@@ -41,9 +41,19 @@ let simResult = '', simSub = '';
 let setupFrequency = 'biweekly';
 let setupBills = null; /* [{name, amount}] pendant l'assistant de configuration */
 let setupDraft = {}; /* valeurs saisies, conservées quand on ajoute/enlève une charge */
+let showingSetup = false; /* l'assistant est un écran parmi d'autres, jamais un blocage */
+let locked = false; /* verrou PIN/biométrie actif à l'ouverture si activé */
+let updateInfo = null; /* {version, url, digest} si une version plus récente existe */
+let updateStatus = '';
+const SECURITY_KEY = 'doubudget.security.v1';
+const SETUP_DRAFT_KEY = 'doubudget.setupDraft.v1';
+const UPDATE_KEY = 'doubudget.update.v1';
+const RELEASE_API = 'https://api.github.com/repos/Yanisimport-bit/doubudget/releases/latest';
+const VERSION_JSON_URL = 'https://yanisimport-bit.github.io/doubudget/version.json';
+const APK_URL = 'https://github.com/Yanisimport-bit/doubudget/releases/latest/download/DouBudget.apk';
 
 function defaultState(){
-  return {configured:false,
+  return {configured:false, setupSkipped:false,
     settings:{income:0, frequency:'biweekly', lastPayday:'', savings:0,
       budgetCurrency:'EUR', displayCurrency:'EUR',
       dzdMode:'official', dzdManualRate:0, square:Object.assign({}, SQUARE_DEFAULT)},
@@ -74,12 +84,19 @@ function loadState(){
   try{
     const raw = localStorage.getItem(STORE_KEY);
     if(!raw) return defaultState();
-    const s = Object.assign(defaultState(), JSON.parse(raw));
-    s.settings = Object.assign(defaultState().settings, s.settings||{});
+    const parsed = JSON.parse(raw);
+    const clean = sanitizeBackup(parsed);
+    const s = clean || defaultState();
     migrateState(s);
-    if(s.ratesCache && s.ratesCache.rates){
-      rates = s.ratesCache.rates;
-      ratesInfo = {date:s.ratesCache.date||'', source:s.ratesCache.source||'dernier taux connu'};
+    if(parsed && isPlainObject(parsed.ratesCache)){
+      const v = validateRatesPayload({result:'success', base_code:'EUR',
+        rates: parsed.ratesCache.rates});
+      if(v){
+        rates = v.rates;
+        ratesInfo = {date: safeStr(parsed.ratesCache.date, 10),
+          source: safeStr(parsed.ratesCache.source, 80) || 'dernier taux connu'};
+        s.ratesCache = {rates: v.rates, date: ratesInfo.date, source: ratesInfo.source};
+      }
     }
     return s;
   }catch(e){ return defaultState(); }
@@ -88,6 +105,386 @@ function save(){ try{ localStorage.setItem(STORE_KEY, JSON.stringify(state)); }c
 function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function num(v){ const n = parseFloat(String(v).replace(',','.')); return isFinite(n) ? n : 0; }
+
+/* ---------- Sécurité : validation des données extérieures ---------- */
+/* Tout ce qui vient de l'extérieur (taux en ligne, sauvegarde importée,
+   réponse GitHub) est validé strictement avant usage. En cas de doute,
+   on rejette et on garde les données locales connues. */
+function isPlainObject(o){ return !!o && typeof o === 'object' && !Array.isArray(o); }
+function safeStr(v, max){ return typeof v === 'string' ? v.slice(0, max||200) : ''; }
+function safeNum(v, min, max){
+  const n = typeof v === 'number' ? v : NaN;
+  return isFinite(n) && n >= min && n <= max ? n : null;
+}
+function safeId(v){
+  const s = safeStr(v, 64);
+  return /^[A-Za-z0-9_-]+$/.test(s) ? s : uid();
+}
+function validCurrencyCode(c){ return typeof c === 'string' && /^[A-Z]{3}$/.test(c) && !!rates[c]; }
+function validIsoDate(s){
+  if(typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = parseDate(s);
+  return !!d && isoDate(d) === s;
+}
+/* Réponse de l'API des taux : types, bornes, devises attendues, cohérence
+   avec les taux embarqués. Une réponse aberrante est rejetée en bloc. */
+function validateRatesPayload(d){
+  if(!isPlainObject(d) || d.result !== 'success' || d.base_code !== 'EUR') return null;
+  if(!isPlainObject(d.rates)) return null;
+  const entries = Object.entries(d.rates);
+  if(entries.length < 100 || entries.length > 300) return null;
+  const clean = {};
+  for(const [code, value] of entries){
+    if(!/^[A-Z]{3}$/.test(code)) return null;
+    const v = safeNum(value, 1e-6, 1e7);
+    if(v === null) return null;
+    clean[code] = v;
+  }
+  if(clean.EUR !== 1) return null;
+  for(const c of ['DZD','MAD','TND','XOF','XAF','USD','GBP','CHF'])
+    if(!clean[c]) return null;
+  const bundled = window.BUNDLED_RATES || {};
+  for(const c of ['USD','GBP','DZD','MAD','TND']){
+    if(bundled[c] && (clean[c] / bundled[c] < 0.1 || clean[c] / bundled[c] > 10)) return null;
+  }
+  let date = '';
+  if(typeof d.time_last_update_unix === 'number' && isFinite(d.time_last_update_unix)){
+    const dt = new Date(d.time_last_update_unix * 1000);
+    if(!isNaN(dt) && dt.getFullYear() >= 2020 && dt.getFullYear() <= 2100) date = isoDate(dt);
+  }
+  return {rates: clean, date};
+}
+/* Sauvegarde importée : schéma strict, tailles bornées, aucun champ inconnu
+   conservé, jamais de réglages de sécurité importés (le PIN reste local). */
+function sanitizeBackup(data){
+  if(!isPlainObject(data) || !isPlainObject(data.settings)) return null;
+  const st = data.settings;
+  const freq = ['weekly','biweekly','monthly'].includes(st.frequency) ? st.frequency : 'biweekly';
+  const settings = {
+    income: safeNum(st.income, 0, 1e9) ?? 0,
+    frequency: freq,
+    lastPayday: validIsoDate(st.lastPayday) ? st.lastPayday : '',
+    savings: safeNum(st.savings, 0, 1e9) ?? 0,
+    budgetCurrency: validCurrencyCode(st.budgetCurrency) ? st.budgetCurrency : 'EUR',
+    displayCurrency: validCurrencyCode(st.displayCurrency) ? st.displayCurrency : 'EUR',
+    dzdMode: ['official','square','manual'].includes(st.dzdMode) ? st.dzdMode : 'official',
+    dzdManualRate: safeNum(st.dzdManualRate, 0, 1e6) ?? 0,
+    square: Object.assign({}, SQUARE_DEFAULT),
+    displayReset11: true
+  };
+  if(isPlainObject(st.square)){
+    const buy = safeNum(st.square.buy, 1, 1e6), sell = safeNum(st.square.sell, 1, 1e6);
+    if(buy && sell) settings.square = {buy, sell,
+      date: validIsoDate(st.square.date) ? st.square.date : SQUARE_DEFAULT.date,
+      source: safeStr(st.square.source, 160) || SQUARE_DEFAULT.source,
+      url: SQUARE_DEFAULT.url};
+  }
+  const cleanList = (list, max, fn) => Array.isArray(list) ? list.slice(0, max).map(fn).filter(Boolean) : [];
+  const bills = cleanList(data.bills, 200, b => isPlainObject(b) ? {
+    id: safeId(b.id), name: safeStr(b.name, 120) || 'Charge',
+    amount: safeNum(b.amount, 0, 1e9) ?? 0,
+    day: Math.min(31, Math.max(1, Math.round(safeNum(b.day, -1e6, 1e6) ?? 1)))} : null);
+  const envelopes = cleanList(data.envelopes, 100, e => isPlainObject(e) ? {
+    id: safeId(e.id), name: safeStr(e.name, 120) || 'Enveloppe',
+    amount: safeNum(e.amount, 0, 1e9) ?? 0} : null);
+  const envIds = new Set(envelopes.map(e => e.id));
+  const expenses = cleanList(data.expenses, 10000, e => {
+    if(!isPlainObject(e)) return null;
+    const amount = safeNum(e.amount, 0, 1e9);
+    if(amount === null || !validIsoDate(e.date)) return null;
+    const currency = validCurrencyCode(e.currency) ? e.currency : settings.budgetCurrency;
+    return {id: safeId(e.id), amount, currency,
+      converted: safeNum(e.converted, -1e9, 1e9) ?? amount,
+      envelopeId: envIds.has(e.envelopeId) ? e.envelopeId : '',
+      date: e.date, note: safeStr(e.note, 300), store: safeStr(e.store, 120)};
+  });
+  return {configured: data.configured === true || settings.income > 0,
+    setupSkipped: data.setupSkipped === true,
+    settings, bills, envelopes, expenses, ratesCache: null};
+}
+
+/* ---------- Verrouillage : PIN optionnel + biométrie optionnelle ---------- */
+/* Le PIN est un verrou d'accès, pas un chiffrement : les données restent
+   dans le stockage local de l'appareil, protégées par le verrouillage du
+   téléphone lui-même. Le PIN n'est jamais stocké en clair (PBKDF2 salé). */
+function loadSecurity(){
+  try{
+    const raw = localStorage.getItem(SECURITY_KEY);
+    if(!raw) return {pinSalt:'', pinHash:'', iterations:0, biometric:false, webauthnCredId:'',
+      failed:0, lockUntil:0};
+    const s = JSON.parse(raw);
+    return {pinSalt: safeStr(s.pinSalt, 64), pinHash: safeStr(s.pinHash, 128),
+      iterations: safeNum(s.iterations, 0, 2000000) ?? 0,
+      biometric: s.biometric === true,
+      webauthnCredId: safeStr(s.webauthnCredId, 512),
+      failed: safeNum(s.failed, 0, 1000) ?? 0,
+      lockUntil: safeNum(s.lockUntil, 0, 1e15) ?? 0};
+  }catch(e){ return {pinSalt:'', pinHash:'', iterations:0, biometric:false, webauthnCredId:'', failed:0, lockUntil:0}; }
+}
+let security = loadSecurity();
+function saveSecurity(){ try{ localStorage.setItem(SECURITY_KEY, JSON.stringify(security)); }catch(e){} }
+function pinEnabled(){ return !!(security.pinSalt && security.pinHash); }
+function bytesToB64(bytes){
+  let bin = ''; bytes.forEach(b => { bin += String.fromCharCode(b); });
+  return btoa(bin);
+}
+function b64ToBytes(b64){
+  const bin = atob(b64); const out = new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function hashPin(pin, saltB64, iterations){
+  const enc = new TextEncoder();
+  if(window.crypto && crypto.subtle && crypto.subtle.deriveBits){
+    const key = await crypto.subtle.importKey('raw', enc.encode(String(pin)), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits(
+      {name:'PBKDF2', salt: b64ToBytes(saltB64), iterations, hash:'SHA-256'}, key, 256);
+    return bytesToB64(new Uint8Array(bits));
+  }
+  /* Repli sans WebCrypto (contexte non sécurisé) : hachage itéré, jamais en clair. */
+  let h = saltB64 + ':' + String(pin);
+  for(let i=0;i<iterations;i++){
+    let x = 0x811c9dc5;
+    for(let j=0;j<h.length;j++){ x ^= h.charCodeAt(j); x = Math.imul(x, 0x01000193) >>> 0; }
+    h = x.toString(16) + ':' + saltB64 + ':' + String(pin);
+  }
+  return h;
+}
+async function setPin(pin){
+  const salt = new Uint8Array(16);
+  if(window.crypto && crypto.getRandomValues) crypto.getRandomValues(salt);
+  else for(let i=0;i<16;i++) salt[i] = Math.floor(Math.random()*256);
+  security.pinSalt = bytesToB64(salt);
+  security.iterations = 120000;
+  security.pinHash = await hashPin(pin, security.pinSalt, security.iterations);
+  security.failed = 0; security.lockUntil = 0;
+  saveSecurity();
+}
+function clearPin(){
+  security.pinSalt = ''; security.pinHash = ''; security.iterations = 0;
+  security.biometric = false; security.webauthnCredId = '';
+  security.failed = 0; security.lockUntil = 0;
+  saveSecurity();
+}
+async function verifyPin(pin){
+  if(!pinEnabled()) return true;
+  const now = Date.now();
+  if(security.lockUntil > now) return false;
+  const hash = await hashPin(pin, security.pinSalt, security.iterations || 120000);
+  if(hash === security.pinHash){
+    security.failed = 0; security.lockUntil = 0; saveSecurity();
+    return true;
+  }
+  security.failed = (security.failed || 0) + 1;
+  /* Délai progressif après 3 échecs : 30 s, 1 min, 2 min, 5 min max. */
+  if(security.failed >= 3){
+    const delay = Math.min(300000, 30000 * Math.pow(2, security.failed - 3));
+    security.lockUntil = now + delay;
+  }
+  saveSecurity();
+  return false;
+}
+/* Biométrie : le téléphone gère empreinte/visage, l'app ne reçoit qu'un oui/non.
+   Android APK : pont natif (BiometricPrompt). PWA : WebAuthn si disponible. */
+function nativePlugin(){
+  try{
+    if(window.Capacitor && Capacitor.isNativePlatform && Capacitor.isNativePlatform() &&
+       Capacitor.Plugins && Capacitor.Plugins.DouNative) return Capacitor.Plugins.DouNative;
+  }catch(e){}
+  return null;
+}
+function isNativeApp(){ return !!nativePlugin() ||
+  !!(window.Capacitor && Capacitor.isNativePlatform && Capacitor.isNativePlatform()); }
+async function biometricAvailable(){
+  const native = nativePlugin();
+  if(native && native.biometricAvailable){
+    try{ const r = await native.biometricAvailable(); return !!(r && r.available); }
+    catch(e){ return false; }
+  }
+  try{
+    if(window.PublicKeyCredential &&
+       PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable)
+      return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+  }catch(e){}
+  return false;
+}
+async function biometricEnroll(){
+  const native = nativePlugin();
+  if(native && native.biometricAuthenticate){
+    const r = await native.biometricAuthenticate();
+    return !!(r && r.success);
+  }
+  if(!window.PublicKeyCredential || !navigator.credentials) return false;
+  const challenge = new Uint8Array(32);
+  crypto.getRandomValues(challenge);
+  const cred = await navigator.credentials.create({publicKey: {
+    challenge, rp: {name: 'DouBudget'},
+    user: {id: new TextEncoder().encode('doubudget-local-user'),
+           name: 'DouBudget', displayName: 'DouBudget'},
+    pubKeyCredParams: [{type:'public-key', alg:-7}, {type:'public-key', alg:-257}],
+    authenticatorSelection: {authenticatorAttachment:'platform', userVerification:'required',
+                             residentKey:'preferred'},
+    timeout: 60000, attestation: 'none'}});
+  if(!cred || !cred.rawId) return false;
+  security.webauthnCredId = bytesToB64(new Uint8Array(cred.rawId));
+  saveSecurity();
+  return true;
+}
+async function biometricUnlock(){
+  const native = nativePlugin();
+  if(native && native.biometricAuthenticate){
+    try{ const r = await native.biometricAuthenticate(); return !!(r && r.success); }
+    catch(e){ return false; }
+  }
+  if(!security.webauthnCredId || !navigator.credentials) return false;
+  try{
+    const challenge = new Uint8Array(32);
+    crypto.getRandomValues(challenge);
+    const assertion = await navigator.credentials.get({publicKey: {
+      challenge, timeout: 60000, userVerification: 'required',
+      allowCredentials: [{type:'public-key', id: b64ToBytes(security.webauthnCredId)}]}});
+    return !!assertion;
+  }catch(e){ return false; }
+}
+
+/* ---------- Mise à jour intégrée ---------- */
+function compareVersions(a, b){
+  const pa = String(a).replace(/^v/i,'').split('.').map(n => parseInt(n,10) || 0);
+  const pb = String(b).replace(/^v/i,'').split('.').map(n => parseInt(n,10) || 0);
+  for(let i=0;i<Math.max(pa.length,pb.length);i++){
+    if((pa[i]||0) !== (pb[i]||0)) return (pa[i]||0) > (pb[i]||0) ? 1 : -1;
+  }
+  return 0;
+}
+function loadPendingUpdate(){
+  try{
+    const raw = localStorage.getItem(UPDATE_KEY);
+    if(!raw) return;
+    const u = JSON.parse(raw);
+    if(u && typeof u.version === 'string' && compareVersions(u.version, APP_VERSION) > 0)
+      updateInfo = {version: u.version.slice(0,20),
+        url: typeof u.url === 'string' ? u.url : APK_URL,
+        digest: typeof u.digest === 'string' && /^[0-9a-f]{64}$/i.test(u.digest) ? u.digest : ''};
+  }catch(e){}
+}
+function storePendingUpdate(){
+  try{
+    if(updateInfo) localStorage.setItem(UPDATE_KEY, JSON.stringify(
+      Object.assign({lastCheck: Date.now()}, updateInfo)));
+    else localStorage.setItem(UPDATE_KEY, JSON.stringify({lastCheck: Date.now()}));
+  }catch(e){}
+}
+async function fetchJsonTimeout(url, ms){
+  const ctrl = ('AbortController' in window) ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(()=>ctrl.abort(), ms || 8000) : null;
+  try{
+    const r = await fetch(url, Object.assign({cache:'no-store'},
+      ctrl ? {signal: ctrl.signal} : {}));
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { if(timer) clearTimeout(timer); }
+}
+/* Vérifie la dernière release GitHub (et version.json en repli pour la PWA).
+   Échec/hors-ligne : silencieux, l'app n'est jamais bloquée. */
+async function checkForUpdate(manual){
+  if(!manual){
+    try{
+      const raw = localStorage.getItem(UPDATE_KEY);
+      const last = raw ? (JSON.parse(raw).lastCheck || 0) : 0;
+      if(Date.now() - last < 6 * 3600 * 1000) return updateInfo;
+    }catch(e){}
+  }
+  if(manual){ updateStatus = 'Recherche d’une mise à jour…'; render(); }
+  let found = null;
+  try{
+    const rel = await fetchJsonTimeout(RELEASE_API, 8000);
+    const version = String((rel && rel.tag_name) || '').replace(/^v/i,'');
+    if(/^\d+\.\d+\.\d+$/.test(version) && compareVersions(version, APP_VERSION) > 0){
+      const assets = Array.isArray(rel.assets) ? rel.assets : [];
+      const asset = assets.find(a => a && a.name === 'DouBudget.apk');
+      const url = asset && typeof asset.browser_download_url === 'string' &&
+        asset.browser_download_url.startsWith(
+          'https://github.com/Yanisimport-bit/doubudget/releases/download/')
+        ? asset.browser_download_url : APK_URL;
+      const digest = asset && typeof asset.digest === 'string'
+        ? asset.digest.replace(/^sha256:/,'') : '';
+      found = {version, url,
+        digest: /^[0-9a-f]{64}$/i.test(digest) ? digest.toLowerCase() : ''};
+    }
+  }catch(e){ /* repli version.json ci-dessous */ }
+  if(!found){
+    try{
+      const v = await fetchJsonTimeout(VERSION_JSON_URL + '?t=' + Date.now(), 8000);
+      const version = v && typeof v.version === 'string' ? v.version : '';
+      if(/^\d+\.\d+\.\d+$/.test(version) && compareVersions(version, APP_VERSION) > 0)
+        found = {version, url: APK_URL, digest: ''};
+    }catch(e){ /* hors-ligne : silence */ }
+  }
+  if(found){ updateInfo = found; }
+  else if(manual && !updateInfo){ /* rien de plus récent, ou injoignable */ }
+  else if(!found && updateInfo && compareVersions(updateInfo.version, APP_VERSION) <= 0) updateInfo = null;
+  storePendingUpdate();
+  if(manual) updateStatus = updateInfo
+    ? 'Version ' + updateInfo.version + ' disponible.'
+    : 'Tu as déjà la dernière version (' + APP_VERSION + '), ou la vérification n’a pas abouti (connexion ?).';
+  render();
+  return updateInfo;
+}
+async function applyUpdate(){
+  if(!updateInfo) return;
+  const native = nativePlugin();
+  if(native && native.downloadAndInstall){
+    updateStatus = 'Téléchargement de la version ' + updateInfo.version + '…';
+    render();
+    try{
+      const can = native.canInstall ? await native.canInstall() : {allowed:true};
+      if(can && can.allowed === false){
+        updateStatus = 'Autorise « Installer des applications inconnues » pour DouBudget ' +
+          'dans l’écran qui va s’ouvrir, puis appuie à nouveau sur Mettre à jour.';
+        render();
+        if(native.openInstallSettings) await native.openInstallSettings();
+        return;
+      }
+      await native.downloadAndInstall({url: updateInfo.url, sha256: updateInfo.digest || ''});
+      updateStatus = 'Confirme l’installation : tes données seront conservées.';
+    }catch(e){
+      updateStatus = 'Mise à jour impossible pour le moment : ' +
+        (e && e.message ? e.message : 'réessaie plus tard') +
+        '. Tu peux aussi utiliser le code Downloader 1065302.';
+    }
+    render();
+    return;
+  }
+  /* PWA iPhone/navigateur : purge du cache de l'app (pas des données), rechargement. */
+  updateStatus = 'Installation de la version ' + updateInfo.version + '…';
+  render();
+  try{
+    if('serviceWorker' in navigator){
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map(r => r.update().catch(()=>{})));
+    }
+    if(window.caches){
+      const keys = await caches.keys();
+      await Promise.all(keys.filter(k => k.startsWith('doubudget-')).map(k => caches.delete(k)));
+    }
+  }catch(e){}
+  try{ localStorage.removeItem(UPDATE_KEY); }catch(e){}
+  location.replace(location.pathname + '?maj=' + Date.now());
+}
+function updateBannerHtml(){
+  if(!updateInfo) return '';
+  return '<div class="card update-banner" role="alert">' +
+    '<div class="label">Mise à jour disponible</div>' +
+    '<div class="update-title">DouBudget ' + esc(updateInfo.version) + ' est prêt ' +
+    '<span class="muted">(tu es en ' + APP_VERSION + ')</span></div>' +
+    '<button class="cta" id="doUpdateBtn">Mettre à jour maintenant</button>' +
+    (updateStatus ? '<p class="muted" style="margin:8px 0 0">' + esc(updateStatus) + '</p>' : '') +
+    '<p class="muted" style="margin:6px 0 0">Tes données restent sur ton téléphone et sont conservées.</p></div>';
+}
+function bindUpdateBanner(){
+  const b = document.getElementById('doUpdateBtn');
+  if(b) b.onclick = () => applyUpdate();
+}
 
 const nameFmt = (()=>{ try{ return new Intl.DisplayNames(['fr'],{type:'currency'}); }catch(e){ return null; } })();
 function nameOf(c){ try{ return (nameFmt && nameFmt.of(c)) || c; }catch(e){ return c; } }
@@ -228,14 +625,13 @@ function refreshRates(){
     .then(r => r.json())
     .then(d => {
       if(timer) clearTimeout(timer);
-      if(d && d.rates && d.rates.EUR){
-        rates = d.rates;
-        const date = d.time_last_update_unix
-          ? new Date(d.time_last_update_unix*1000).toISOString().slice(0,10) : isoDate(new Date());
-        ratesInfo = {date, source:'ExchangeRate-API (en ligne)'};
-        state.ratesCache = {rates:d.rates, date, source:ratesInfo.source};
+      const v = validateRatesPayload(d);
+      if(v){
+        rates = v.rates;
+        ratesInfo = {date: v.date || isoDate(new Date()), source:'ExchangeRate-API (en ligne)'};
+        state.ratesCache = {rates:v.rates, date:ratesInfo.date, source:ratesInfo.source};
         save(); render();
-      }
+      } /* réponse aberrante : rejetée, dernier taux connu conservé */
     })
     .catch(()=>{ if(timer) clearTimeout(timer); /* on garde le dernier taux connu, sans rien inventer */ });
 }
@@ -279,18 +675,70 @@ function renderNav(){
   document.getElementById('bottomNav').innerHTML = TABS.map(([id,ic,lab]) =>
     '<button data-tab="'+id+'" class="'+(tab===id?'on':'')+'"><span class="ic">'+ic+'</span>'+lab+'</button>').join('');
   document.querySelectorAll('#bottomNav [data-tab]').forEach(b =>
-    b.onclick = () => { tab = b.dataset.tab; render(); window.scrollTo({top:0}); });
+    b.onclick = () => { if(locked) return; tab = b.dataset.tab; showingSetup = false;
+      render(); window.scrollTo({top:0}); });
 }
 function render(){
   renderNav();
   document.getElementById('rateNote').textContent = rateNoteText();
   const main = document.getElementById('main');
-  if(!state.configured){ main.innerHTML = setupHtml(); bindSetup(); return; }
-  if(tab==='home'){ main.innerHTML = homeHtml(); bindHome(); }
+  if(locked){ main.innerHTML = lockHtml(); bindLock(); return; }
+  if(showingSetup){ main.innerHTML = updateBannerHtml() + setupHtml(); bindUpdateBanner(); bindSetup(); return; }
+  if(tab==='home'){ main.innerHTML = updateBannerHtml() + homeHtml(); bindUpdateBanner(); bindHome(); }
   else if(tab==='env'){ main.innerHTML = envHtml(); bindEnv(); }
   else if(tab==='exp'){ main.innerHTML = expHtml(); bindExp(); }
   else if(tab==='cur'){ main.innerHTML = curHtml(); bindCur(); }
   else { main.innerHTML = setHtml(); bindSet(); }
+}
+/* Écran de verrouillage PIN / biométrie (optionnel, activé dans Réglages). */
+function lockHtml(){
+  const wait = security.lockUntil > Date.now()
+    ? Math.ceil((security.lockUntil - Date.now()) / 1000) : 0;
+  return '<div class="card lock-card"><div class="lock-icon" aria-hidden="true">🔒</div>' +
+  '<h2 style="text-align:center;margin-top:6px">DouBudget est verrouillé</h2>' +
+  '<p class="muted" style="text-align:center">Entre ton code PIN pour ouvrir ton budget.</p>' +
+  (security.biometric ? '<button class="cta" id="lockBio">Déverrouiller avec empreinte / visage</button>' : '') +
+  '<label class="flabel">Code PIN</label>' +
+  '<input id="lockPin" type="password" inputmode="numeric" autocomplete="off" ' +
+  'placeholder="••••" maxlength="12">' +
+  '<button class="cta" id="lockBtn">Ouvrir</button>' +
+  (wait ? '<p class="warn-text">Trop d’essais : réessaie dans ' + wait + ' s.</p>' : '') +
+  '<p class="muted" style="margin-top:14px">Code oublié ? Il n’y a pas de porte dérobée : ' +
+  'la seule solution est de réinitialiser les données de l’application sur cet appareil.</p>' +
+  '<button class="cta ghost" id="lockReset">J’ai oublié mon code</button></div>';
+}
+function bindLock(){
+  const unlock = () => { locked = false; render(); };
+  const bio = document.getElementById('lockBio');
+  if(bio) bio.onclick = async () => {
+    if(await biometricUnlock()) unlock();
+    else toast('Biométrie non reconnue : utilise ton code PIN');
+  };
+  const tryPin = async () => {
+    const pin = document.getElementById('lockPin').value;
+    if(!pin){ toast('Entre ton code PIN'); return; }
+    if(await verifyPin(pin)) unlock();
+    else { render(); toast(security.lockUntil > Date.now()
+      ? 'Trop d’essais, attends un peu' : 'Code incorrect'); }
+  };
+  document.getElementById('lockBtn').onclick = tryPin;
+  document.getElementById('lockPin').addEventListener('keydown', e => {
+    if(e.key === 'Enter') tryPin();
+  });
+  document.getElementById('lockReset').onclick = () => {
+    if(confirm('Réinitialiser DouBudget sur cet appareil ? Paie, charges, enveloppes, ' +
+        'dépenses et code PIN seront effacés. Sans sauvegarde exportée, c’est irréversible.') &&
+       confirm('Tu es sûr ? C’est la seule façon de rouvrir l’application sans le code.')){
+      localStorage.removeItem(STORE_KEY);
+      localStorage.removeItem(SECURITY_KEY);
+      localStorage.removeItem(SETUP_DRAFT_KEY);
+      security = loadSecurity();
+      state = defaultState(); locked = false; showingSetup = true; tab = 'home';
+      setupBills = null; setupDraft = {};
+      render(); toast('Application réinitialisée');
+    }
+  };
+  if(security.biometric && bio) setTimeout(() => bio.click(), 350);
 }
 
 /* Boutons de fréquence cliquables (pas de case numérique). */
@@ -322,7 +770,25 @@ function billCatalogOptions(excludeNames){
 const SETUP_BILLS_DEFAULT = ['Loyer','Électricité','Internet / Box','Téléphone mobile',
   'Assurance habitation','Assurance véhicule','Mutuelle santé'];
 const SETUP_ENVS = ['Courses','Carburant','Famille','Maison','Loisirs','Imprévus'];
+function loadSetupDraft(){
+  try{
+    const raw = localStorage.getItem(SETUP_DRAFT_KEY);
+    if(!raw) return;
+    const d = JSON.parse(raw);
+    if(!isPlainObject(d)) return;
+    if(isPlainObject(d.draft)) setupDraft = d.draft;
+    if(Array.isArray(d.bills) && d.bills.length)
+      setupBills = d.bills.slice(0,50).map(b => ({name: safeStr(b && b.name,120) || 'Charge',
+        amount: safeStr(b && b.amount, 32)}));
+    if(['weekly','biweekly','monthly'].includes(d.frequency)) setupFrequency = d.frequency;
+  }catch(e){}
+}
+function persistSetupDraft(){
+  try{ localStorage.setItem(SETUP_DRAFT_KEY, JSON.stringify(
+    {draft: setupDraft, bills: setupBills, frequency: setupFrequency})); }catch(e){}
+}
 function setupHtml(){
+  if(!setupBills){ loadSetupDraft(); }
   if(!setupBills) setupBills = SETUP_BILLS_DEFAULT.map(name => ({name, amount:''}));
   const today = isoDate(todayStart());
   return '<h2>Bienvenue dans DouBudget</h2>' +
@@ -356,7 +822,10 @@ function setupHtml(){
   '</div>' +
   '<h3>Vérifie bien tes montants</h3><div class="card recap" id="suRecap"></div>' +
   '<button class="cta" id="suStart">C’est juste, commencer</button>' +
-  '<p class="note">Tu pourras tout modifier ensuite dans Réglages, Enveloppes et Dépenses.</p>';
+  '<button class="cta ghost" id="suSkip">Passer pour l’instant, configurer plus tard</button>' +
+  '<p class="note">Tu peux naviguer dans toute l’application sans terminer la configuration : ' +
+  'tes saisies sont gardées et tu pourras reprendre quand tu veux. ' +
+  'Tu pourras aussi tout modifier ensuite dans Réglages, Enveloppes et Dépenses.</p>';
 }
 function syncSetupBillsFromDom(){
   if(!setupBills) return;
@@ -373,6 +842,7 @@ function syncSetupBillsFromDom(){
     const el = document.getElementById('suEnv'+i);
     if(el) setupDraft['suEnv'+i] = el.value;
   });
+  persistSetupDraft();
 }
 function setupValues(){
   syncSetupBillsFromDom();
@@ -442,26 +912,50 @@ function bindSetup(){
   document.getElementById('suBillAddFree').onclick = () =>
     addSetupBill(document.getElementById('suBillFree').value);
   updateSetupRecap();
+  document.getElementById('suSkip').onclick = () => {
+    syncSetupBillsFromDom();
+    state.setupSkipped = true; save();
+    showingSetup = false; tab = 'home'; render(); window.scrollTo({top:0});
+    toast('Pas de souci : tu configureras quand tu veux');
+  };
   document.getElementById('suStart').onclick = () => {
     const v = setupValues();
     if(v.income <= 0){ toast('Entre le montant de ta paie pour commencer'); return; }
     if(!v.last){ toast('Donne la date de ton dernier paiement'); return; }
     state.settings = {income:v.income, frequency:v.frequency, lastPayday:v.last,
       savings:v.savings, budgetCurrency:v.cur, displayCurrency:v.cur,
-      dzdMode:'official', dzdManualRate:0, square:Object.assign({}, SQUARE_DEFAULT)};
+      dzdMode: state.settings.dzdMode || 'official',
+      dzdManualRate: state.settings.dzdManualRate || 0,
+      square: state.settings.square || Object.assign({}, SQUARE_DEFAULT),
+      displayReset11: true};
     state.bills = setupBills
       .map(b => ({id:uid(), name:b.name, amount:Math.max(0,num(b.amount)), day:1}))
       .filter(b => b.amount > 0);
     state.envelopes = SETUP_ENVS.map((n,i)=>({id:uid(), name:n,
       amount:Math.max(0,num(document.getElementById('suEnv'+i).value))}));
-    state.configured = true; setupBills = null; setupDraft = {}; save(); tab='home'; render();
+    state.configured = true; state.setupSkipped = false;
+    setupBills = null; setupDraft = {};
+    try{ localStorage.removeItem(SETUP_DRAFT_KEY); }catch(e){}
+    save(); showingSetup = false; tab='home'; render();
     toast('C’est prêt ! Bon budget, Dou.');
   };
 }
 
 /* ----- Accueil ----- */
 function homeHtml(){
-  const s = state.settings, sum = budgetSummary(), p = sum.period;
+  const s = state.settings;
+  if(!state.configured || !(s.income > 0)){
+    return '<div class="card hero"><div class="label">Bienvenue dans DouBudget</div>' +
+    '<div class="big" style="font-size:30px">Ton budget n’est pas encore configuré</div>' +
+    '<div class="sub">Donne ta paie, ta fréquence et tes charges : l’application calculera ' +
+    'combien tu peux dépenser par jour, épargne protégée. Tu peux aussi naviguer librement ' +
+    'dans les onglets et configurer plus tard.</div>' +
+    '<button class="cta" id="homeSetupBtn" style="margin-top:16px">Configurer mon budget</button></div>' +
+    '<div class="card"><div class="label">En attendant</div>' +
+    '<p class="muted" style="margin:8px 0 0">Les onglets Enveloppes, Dépenses, Devises et Réglages ' +
+    'fonctionnent déjà. Aucun chiffre n’est inventé : le reste par jour apparaîtra dès que ta paie sera saisie.</p></div>';
+  }
+  const sum = budgetSummary(), p = sum.period;
   const nextStr = p.next.toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long'});
   return '<div class="card hero'+(sum.left<0?' negative':'')+'">' +
     '<div class="label">Tu peux dépenser, par jour</div>' +
@@ -522,14 +1016,21 @@ function storeTotalsInPeriod(){
 }
 function expenseFormHtml(prefix, ed){
   const today = isoDate(todayStart());
-  return '<input id="'+prefix+'Amount" type="number" inputmode="decimal" placeholder="Montant">' +
-  '<label class="flabel">Devise de la dépense</label><select id="'+prefix+'Cur">'+currencyOptions(state.settings.displayCurrency)+'</select>' +
+  const cur = ed ? ed.currency : state.settings.displayCurrency;
+  return '<input id="'+prefix+'Amount" type="number" inputmode="decimal" placeholder="Montant" value="'+(ed?ed.amount:'')+'">' +
+  '<label class="flabel">Devise de la dépense</label><select id="'+prefix+'Cur">'+currencyOptions(cur)+'</select>' +
+  '<label class="flabel">Magasin / enseigne (optionnel)</label>' +
+  '<input id="'+prefix+'Store" type="text" list="'+prefix+'StoreList" autocomplete="off" ' +
+  'placeholder="Ex. Carrefour" value="'+(ed?esc(ed.store||''):'')+'">' +
+  '<datalist id="'+prefix+'StoreList">' +
+    storeOptions().map(n=>'<option value="'+esc(n)+'"></option>').join('') + '</datalist>' +
   '<label class="flabel">Enveloppe</label><select id="'+prefix+'Env">' +
-    state.envelopes.map(e=>'<option value="'+e.id+'">'+esc(e.name)+'</option>').join('') +
-    '<option value="">Sans enveloppe</option></select>' +
-  '<label class="flabel">Date</label><input id="'+prefix+'Date" type="date" value="'+esc(setupDraft.suLast || today)+'">' +
-  '<label class="flabel">Note (optionnel)</label><input id="'+prefix+'Note" type="text" placeholder="Ex. courses au marché">' +
-  '<button class="cta" id="'+prefix+'Add">Ajouter la dépense</button>';
+    state.envelopes.map(e=>'<option value="'+e.id+'"'+(ed&&ed.envelopeId===e.id?' selected':'')+'>'+esc(e.name)+'</option>').join('') +
+    '<option value=""'+(ed&&!ed.envelopeId?' selected':'')+'>Sans enveloppe</option></select>' +
+  '<label class="flabel">Date</label><input id="'+prefix+'Date" type="date" value="'+esc(ed?ed.date:today)+'">' +
+  '<label class="flabel">Note (optionnel)</label><input id="'+prefix+'Note" type="text" placeholder="Ex. courses au marché" value="'+(ed?esc(ed.note||''):'')+'">' +
+  '<button class="cta" id="'+prefix+'Add">'+(ed?'Enregistrer la dépense':'Ajouter la dépense')+'</button>' +
+  (ed ? '<button class="cta ghost" id="'+prefix+'Cancel">Annuler</button>' : '');
 }
 function readExpenseForm(prefix){
   const amount = num(document.getElementById(prefix+'Amount').value);
@@ -543,6 +1044,8 @@ function readExpenseForm(prefix){
   return {amount, currency, envelopeId, date, note, store, converted: toBudget(amount, currency)};
 }
 function bindHome(){
+  const setupBtn = document.getElementById('homeSetupBtn');
+  if(setupBtn){ setupBtn.onclick = () => { showingSetup = true; render(); window.scrollTo({top:0}); }; return; }
   document.getElementById('payCard').onclick = () => {
     tab = 'set'; render(); window.scrollTo({top:0});
     const income = document.getElementById('setIncome');
@@ -688,7 +1191,7 @@ function dzdCardHtml(){
       '<label class="flabel">Corriger le taux de vente (DZD pour 1 €)</label>' +
       '<input id="sqSell" type="number" inputmode="decimal" value="'+sq.sell+'">' +
       '<button class="cta ghost" id="sqSave">Enregistrer mon taux Square</button>' +
-      '<a class="cta ghost link-btn" href="'+esc(sq.url||SQUARE_DEFAULT.url)+'" target="_blank" rel="noopener">Voir le taux du jour</a>';
+      '<a class="cta ghost link-btn" href="'+esc(sq.url||SQUARE_DEFAULT.url)+'" target="_blank" rel="noopener noreferrer">Voir le taux du jour</a>';
   } else if(st.dzdMode === 'manual'){
     detail = '<label class="flabel">Mon taux (DZD pour 1 €)</label>' +
       '<input id="dzdManual" type="number" inputmode="decimal" placeholder="Ex. 278" value="'+(st.dzdManualRate||'')+'">' +
@@ -835,6 +1338,46 @@ function setHtml(){
     '<button class="cta" id="billSave">'+(ed?'Enregistrer':'Ajouter la charge')+'</button>' +
     (ed ? '<button class="cta ghost" id="billCancel">Annuler</button>' : '') + '</div>' +
 
+  (!state.configured
+    ? '<h2>Configuration</h2><div class="card"><p class="muted" style="margin-top:0">' +
+      'Ton budget n’est pas encore configuré. Reprends l’assistant quand tu veux, ' +
+      'tes saisies sont gardées.</p>' +
+      '<button class="cta" id="resumeSetup">Terminer la configuration</button></div>'
+    : '') +
+
+  '<h2>Mise à jour de l’application</h2><div class="card">' +
+    '<div class="kv"><span>Version installée</span><b>v' + APP_VERSION + '</b></div>' +
+    (updateInfo ? '<div class="kv"><span>Nouvelle version</span><b>v' + esc(updateInfo.version) + '</b></div>' : '') +
+    (updateInfo
+      ? '<button class="cta" id="setDoUpdate">Mettre à jour vers ' + esc(updateInfo.version) + '</button>'
+      : '<button class="cta ghost" id="setCheckUpdate">Rechercher une mise à jour</button>') +
+    (updateStatus ? '<p class="muted">' + esc(updateStatus) + '</p>' : '') +
+    '<p class="muted">L’application vérifie toute seule à l’ouverture et t’annonce les nouvelles ' +
+    'versions sur l’accueil, y compris les correctifs de sécurité. Tes données sont conservées.</p></div>' +
+
+  '<h2>Sécurité</h2><div class="card" id="securityCard">' +
+    '<div class="kv"><span>Code PIN</span><b>' + (pinEnabled() ? 'Activé' : 'Désactivé') + '</b></div>' +
+    '<div class="kv"><span>Empreinte / visage</span><b id="bioState">' +
+      (security.biometric ? 'Activé' : 'Désactivé') + '</b></div>' +
+    '<p class="muted">Optionnel : un code PIN pour ouvrir DouBudget, en plus du verrouillage ' +
+    'de ton téléphone. C’est un verrou d’accès, pas un chiffrement : tes données restent sur ' +
+    'cet appareil, sans compte ni serveur. Le code n’est jamais enregistré en clair.</p>' +
+    (pinEnabled()
+      ? '<label class="flabel">Code PIN actuel</label>' +
+        '<input id="pinCurrent" type="password" inputmode="numeric" autocomplete="off" maxlength="12">' +
+        '<label class="flabel">Nouveau code PIN (4 à 12 chiffres)</label>' +
+        '<input id="pinNew" type="password" inputmode="numeric" autocomplete="off" maxlength="12">' +
+        '<button class="cta ghost" id="pinChange">Changer le code PIN</button>' +
+        '<button class="cta ghost" id="bioToggle">' +
+          (security.biometric ? 'Désactiver empreinte / visage' : 'Activer empreinte / visage') + '</button>' +
+        '<button class="cta danger" id="pinDisable">Désactiver le code PIN</button>'
+      : '<label class="flabel">Choisis un code PIN (4 à 12 chiffres)</label>' +
+        '<input id="pinNew" type="password" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="••••">' +
+        '<label class="flabel">Répète le code PIN</label>' +
+        '<input id="pinConfirm" type="password" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="••••">' +
+        '<button class="cta" id="pinEnable">Activer le code PIN</button>') +
+    '<p class="muted" id="bioNote"></p></div>' +
+
   '<h2>Sauvegarde de mes données</h2><div class="card">' +
     '<button class="cta ghost" id="exportJson">Exporter la sauvegarde (JSON)</button>' +
     '<label class="flabel">Importer une sauvegarde JSON</label>' +
@@ -850,6 +1393,11 @@ function setHtml(){
   '<p class="note">DouBudget v'+APP_VERSION+' — gratuit, sans publicité, sans compte, sans connexion bancaire. ' +
   'Sur iPhone : bouton Partager de Safari → « Sur l’écran d’accueil » pour installer l’application.</p>';
 }
+function csvCell(v){
+  let t = String(v).replace(/;/g, ',').replace(/[\r\n]+/g, ' ');
+  if(/^[=+\-@]/.test(t)) t = "'" + t;
+  return t;
+}
 function download(filename, content, type){
   const blob = new Blob([content], {type});
   const url = URL.createObjectURL(blob);
@@ -859,8 +1407,63 @@ function download(filename, content, type){
   setTimeout(()=>URL.revokeObjectURL(url), 4000);
 }
 let setFrequency = null;
+
+function validPinFormat(pin){ return /^\d{4,12}$/.test(String(pin||'')); }
+async function bindSecuritySettings(){
+  const note = document.getElementById('bioNote');
+  const bioBtn = document.getElementById('bioToggle');
+  if(bioBtn && !security.biometric){
+    const available = await biometricAvailable();
+    if(!available){
+      bioBtn.disabled = true; bioBtn.style.opacity = '.45';
+      if(note) note.textContent = 'Empreinte / visage non disponible sur cet appareil ou ce navigateur : le code PIN reste ton verrou.';
+    } else if(note) note.textContent = 'Ton téléphone gère l’empreinte ou le visage : DouBudget ne reçoit qu’un oui ou un non, rien ne sort de l’appareil. Le code PIN reste toujours utilisable en secours.';
+  }
+  const enable = document.getElementById('pinEnable');
+  if(enable) enable.onclick = async () => {
+    const pin = document.getElementById('pinNew').value;
+    const confirmPin = document.getElementById('pinConfirm').value;
+    if(!validPinFormat(pin)){ toast('Code PIN : 4 à 12 chiffres'); return; }
+    if(pin !== confirmPin){ toast('Les deux codes ne correspondent pas'); return; }
+    await setPin(pin); render(); toast('Code PIN activé 🔒');
+  };
+  const change = document.getElementById('pinChange');
+  if(change) change.onclick = async () => {
+    const current = document.getElementById('pinCurrent').value;
+    const pin = document.getElementById('pinNew').value;
+    if(!(await verifyPin(current))){ toast('Code actuel incorrect'); return; }
+    if(!validPinFormat(pin)){ toast('Nouveau code : 4 à 12 chiffres'); return; }
+    await setPin(pin); render(); toast('Code PIN changé');
+  };
+  const disable = document.getElementById('pinDisable');
+  if(disable) disable.onclick = async () => {
+    const current = document.getElementById('pinCurrent').value;
+    if(!(await verifyPin(current))){ toast('Entre ton code actuel pour désactiver'); return; }
+    if(!confirm('Désactiver le code PIN et la biométrie ?')) return;
+    clearPin(); render(); toast('Code PIN désactivé');
+  };
+  if(bioBtn) bioBtn.onclick = async () => {
+    if(security.biometric){
+      security.biometric = false; security.webauthnCredId = ''; saveSecurity();
+      render(); toast('Empreinte / visage désactivé'); return;
+    }
+    try{
+      if(await biometricEnroll()){
+        security.biometric = true; saveSecurity(); render();
+        toast('Empreinte / visage activé');
+      } else toast('Activation biométrique refusée ou indisponible');
+    }catch(e){ toast('Activation biométrique annulée'); }
+  };
+}
 function bindSet(){
   setFrequency = state.settings.frequency;
+  const resume = document.getElementById('resumeSetup');
+  if(resume) resume.onclick = () => { showingSetup = true; render(); window.scrollTo({top:0}); };
+  const checkBtn = document.getElementById('setCheckUpdate');
+  if(checkBtn) checkBtn.onclick = () => checkForUpdate(true);
+  const doBtn = document.getElementById('setDoUpdate');
+  if(doBtn) doBtn.onclick = () => applyUpdate();
+  bindSecuritySettings();
   const updateNextComputed = () => {
     const last = parseDate(document.getElementById('setLast').value);
     const el = document.getElementById('setNextComputed');
@@ -902,6 +1505,7 @@ function bindSet(){
     s.frequency = setFrequency || s.frequency;
     s.lastPayday = document.getElementById('setLast').value || s.lastPayday;
     s.savings = Math.max(0, num(document.getElementById('setSavings').value));
+    if(s.income > 0 && s.lastPayday){ state.configured = true; state.setupSkipped = false; }
     save(); render(); toast('Réglages enregistrés');
   };
   document.getElementById('billSave').onclick = () => {
@@ -928,26 +1532,30 @@ function bindSet(){
     }
   });
   document.getElementById('exportJson').onclick = () => {
-    download('doubudget-sauvegarde.json', JSON.stringify(state, null, 2), 'application/json');
-    toast('Sauvegarde exportée');
+    if(!confirm('Ce fichier contient tout ton budget (paie, charges, dépenses). ' +
+        'Garde-le en lieu sûr, comme un document personnel, et ne l’envoie qu’à toi-même.\n\nExporter ?')) return;
+    const {ratesCache, ...exportable} = state;
+    download('doubudget-sauvegarde.json', JSON.stringify(exportable, null, 2), 'application/json');
+    toast('Sauvegarde exportée — garde-la en lieu sûr');
   };
   document.getElementById('importJson').onchange = ev => {
     const file = ev.target.files && ev.target.files[0];
     if(!file) return;
+    if(file.size > 2 * 1024 * 1024){ toast('Fichier trop gros : ce n’est pas une sauvegarde DouBudget'); return; }
     file.text().then(txt => {
-      const data = JSON.parse(txt);
-      if(!data || !data.settings) throw new Error('format');
-      if(!confirm('Remplacer toutes les données actuelles par cette sauvegarde ?')) return;
-      state = Object.assign(defaultState(), data);
-      state.settings = Object.assign(defaultState().settings, data.settings);
+      const clean = sanitizeBackup(JSON.parse(txt));
+      if(!clean) throw new Error('format');
+      if(!confirm('Remplacer toutes les données actuelles par cette sauvegarde ? ' +
+          'Ton code PIN, lui, ne change pas.')) return;
+      state = clean;
       migrateState(state);
-      save(); tab='home'; render(); toast('Sauvegarde importée ✓');
+      save(); showingSetup = false; tab='home'; render(); toast('Sauvegarde importée ✓');
     }).catch(()=>toast('Fichier illisible : ce n’est pas une sauvegarde DouBudget'));
   };
   document.getElementById('exportCsv').onclick = () => {
     const head = 'date;magasin;enveloppe;note;montant;devise;montant_budget;devise_budget\n';
     const lines = [...state.expenses].sort((a,b)=>a.date.localeCompare(b.date)).map(e =>
-      [e.date, (e.store||'').replace(/;/g,','), envName(e.envelopeId), (e.note||'').replace(/;/g,','), e.amount, e.currency,
+      [e.date, csvCell(e.store||''), csvCell(envName(e.envelopeId)), csvCell(e.note||''), e.amount, e.currency,
        Math.round(e.converted*100)/100, state.settings.budgetCurrency].join(';'));
     download('doubudget-depenses.csv', '﻿' + head + lines.join('\n'), 'text/csv;charset=utf-8');
     toast('Dépenses exportées en CSV');
@@ -956,8 +1564,12 @@ function bindSet(){
     if(confirm('Tout effacer ? Paie, charges, enveloppes et dépenses seront supprimées de cet appareil.') &&
        confirm('Tu es sûr ? Sans sauvegarde exportée, c’est irréversible.')){
       localStorage.removeItem(STORE_KEY);
+      localStorage.removeItem(SECURITY_KEY);
+      localStorage.removeItem(SETUP_DRAFT_KEY);
+      security = loadSecurity();
       state = defaultState(); editing = {bill:null, envelope:null, expense:null};
-      tab='home'; render(); toast('Tout est effacé. On recommence proprement.');
+      setupBills = null; setupDraft = {};
+      showingSetup = true; tab='home'; render(); toast('Tout est effacé. On recommence proprement.');
     }
   };
 }
@@ -967,12 +1579,41 @@ document.getElementById('versionBadge').textContent = 'v' + APP_VERSION;
 document.getElementById('sheetClose').onclick = closeSheet;
 document.getElementById('sheet').addEventListener('click', e => { if(e.target.id==='sheet') closeSheet(); });
 document.getElementById('curSearch').addEventListener('input', renderCurrencies);
+locked = pinEnabled();
+showingSetup = !state.configured && !state.setupSkipped;
+loadPendingUpdate();
 render();
 refreshRates();
+checkForUpdate(false);
 if('serviceWorker' in navigator && /^https?:$/.test(location.protocol)){
-  navigator.serviceWorker.register('sw.js').catch(()=>{});
+  let swReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    /* Nouveau service worker actif : un rechargement propre, données intactes,
+       pour ne plus rester bloqué sur une ancienne version en cache. */
+    if(swReloaded || locked) return;
+    swReloaded = true;
+    try{
+      if(sessionStorage.getItem('doubudget.swReload') === APP_VERSION) return;
+      sessionStorage.setItem('doubudget.swReload', APP_VERSION);
+    }catch(e){}
+    location.reload();
+  });
+  navigator.serviceWorker.register('sw.js')
+    .then(reg => reg.update().catch(()=>{}))
+    .catch(()=>{});
 }
+/* Re-verrouillage si l'app reste en arrière-plan plus d'une minute. */
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden) hiddenAt = Date.now();
+  else if(pinEnabled() && hiddenAt && Date.now() - hiddenAt > 60000 && !locked){
+    locked = true; render();
+  }
+});
 /* Exposé pour les tests automatisés (aucune donnée personnelle). */
 window.DouBudget = {convert, budgetSummary, periodInfo, billsPerPeriod, monthlyBillsTotal, calcDetailText,
   nextPaydayFrom, addStep, migrateState, usedStores, storeTotalsInPeriod, dzdRates,
-  get rates(){ return rates; }, get state(){ return state; }, version: APP_VERSION};
+  validateRatesPayload, sanitizeBackup, compareVersions, hashPin, verifyPin, setPin, clearPin,
+  pinEnabled, biometricAvailable, checkForUpdate,
+  get rates(){ return rates; }, get state(){ return state; },
+  get updateInfo(){ return updateInfo; }, version: APP_VERSION};
