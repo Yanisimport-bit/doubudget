@@ -1,8 +1,8 @@
-/* DouBudget service worker v1.2.0 — réseau d'abord pour le code de l'app,
+/* DouBudget service worker v1.2.1 — réseau d'abord pour le code de l'app,
    cache en secours hors-ligne. Évite de rester bloqué sur une ancienne
    version (badge périmé) tout en gardant l'ouverture hors-ligne.
    Les données locales (localStorage) ne sont jamais touchées ici. */
-const CACHE = 'doubudget-v1.2.0';
+const CACHE = 'doubudget-v1.2.1';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'rates.js',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => {

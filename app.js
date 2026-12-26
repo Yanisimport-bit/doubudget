@@ -1,7 +1,7 @@
 'use strict';
-/* DouBudget v1.2.0 — budget par période de paie, 166 devises, données 100 % locales.
+/* DouBudget v1.2.1 — budget par période de paie, 166 devises, données 100 % locales.
    Aucun compte, aucune publicité, aucune connexion bancaire. */
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const STORE_KEY = 'doubudget.v1';
 const AFRICA = ['DZD','MAD','TND','LYD','EGP','MRU','XOF','XAF','NGN','GHS','KES','ETB','ZAR','AOA','BWP','BIF','CVE','KMF','CDF','DJF','ERN','GMD','GNF','LSL','LRD','MGA','MWK','MUR','MZN','NAD','RWF','STN','SCR','SLE','SOS','SSP','SDG','SZL','TZS','UGX','ZMW','ZWG'];
 const COUNTRIES = {DZD:'Algérie',MAD:'Maroc',TND:'Tunisie',LYD:'Libye',EGP:'Égypte',MRU:'Mauritanie',
@@ -45,6 +45,7 @@ let showingSetup = false; /* l'assistant est un écran parmi d'autres, jamais un
 let locked = false; /* verrou PIN/biométrie actif à l'ouverture si activé */
 let updateInfo = null; /* {version, url, digest} si une version plus récente existe */
 let updateStatus = '';
+let dataWarning = ''; /* éléments vraiment invalides écartés au chargement : jamais en silence */
 const SECURITY_KEY = 'doubudget.security.v1';
 const SETUP_DRAFT_KEY = 'doubudget.setupDraft.v1';
 const UPDATE_KEY = 'doubudget.update.v1';
@@ -85,7 +86,10 @@ function loadState(){
     const raw = localStorage.getItem(STORE_KEY);
     if(!raw) return defaultState();
     const parsed = JSON.parse(raw);
-    const clean = sanitizeBackup(parsed);
+    const report = {};
+    const clean = sanitizeBackup(parsed, report);
+    if(report.dropped > 0) dataWarning = report.dropped + ' élément(s) illisible(s) ' +
+      'ont été écartés au chargement (données invalides). Tes autres données sont intactes.';
     const s = clean || defaultState();
     migrateState(s);
     if(parsed && isPlainObject(parsed.ratesCache)){
@@ -99,7 +103,17 @@ function loadState(){
       }
     }
     return s;
-  }catch(e){ return defaultState(); }
+  }catch(e){
+    /* Données illisibles : on garde une copie brute de secours et on le dit,
+       au lieu d'écraser en silence à la prochaine sauvegarde. */
+    try{
+      const raw = localStorage.getItem(STORE_KEY);
+      if(raw) localStorage.setItem(STORE_KEY + '.illisible', raw);
+    }catch(_){}
+    dataWarning = 'Tes données enregistrées étaient illisibles : une copie de secours ' +
+      'a été gardée sur cet appareil et l’application repart d’un état vide.';
+    return defaultState();
+  }
 }
 function save(){ try{ localStorage.setItem(STORE_KEY, JSON.stringify(state)); }catch(e){} }
 function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
@@ -150,13 +164,14 @@ function validateRatesPayload(d){
   let date = '';
   if(typeof d.time_last_update_unix === 'number' && isFinite(d.time_last_update_unix)){
     const dt = new Date(d.time_last_update_unix * 1000);
-    if(!isNaN(dt) && dt.getFullYear() >= 2020 && dt.getFullYear() <= 2100) date = isoDate(dt);
+    if(!isNaN(dt) && dt.getUTCFullYear() >= 2020 && dt.getUTCFullYear() <= 2100) date = dt.toISOString().slice(0,10); /* date UTC du relevé */
   }
   return {rates: clean, date};
 }
 /* Sauvegarde importée : schéma strict, tailles bornées, aucun champ inconnu
    conservé, jamais de réglages de sécurité importés (le PIN reste local). */
-function sanitizeBackup(data){
+function sanitizeBackup(data, report){
+  if(report) report.dropped = 0;
   if(!isPlainObject(data) || !isPlainObject(data.settings)) return null;
   const st = data.settings;
   const freq = ['weekly','biweekly','monthly'].includes(st.frequency) ? st.frequency : 'biweekly';
@@ -179,7 +194,13 @@ function sanitizeBackup(data){
       source: safeStr(st.square.source, 160) || SQUARE_DEFAULT.source,
       url: SQUARE_DEFAULT.url};
   }
-  const cleanList = (list, max, fn) => Array.isArray(list) ? list.slice(0, max).map(fn).filter(Boolean) : [];
+  const cleanList = (list, max, fn) => {
+    if(!Array.isArray(list)) return [];
+    const out = list.slice(0, max).map(fn).filter(Boolean);
+    if(report) report.dropped += Math.min(list.length, max) - out.length;
+    return out;
+  };
+  if(report && st.lastPayday && !validIsoDate(st.lastPayday)) report.dropped++;
   const bills = cleanList(data.bills, 200, b => isPlainObject(b) ? {
     id: safeId(b.id), name: safeStr(b.name, 120) || 'Charge',
     amount: safeNum(b.amount, 0, 1e9) ?? 0,
@@ -529,8 +550,22 @@ function fmtBudget(amountInBudget){ /* montant en devise du budget -> devise d'a
 function toBudget(amount, currency){ return convert(amount, currency, state.settings.budgetCurrency); }
 
 /* ---------- Période de paie ---------- */
-function parseDate(s){ if(!s) return null; const d = new Date(s + 'T00:00:00'); return isNaN(d) ? null : d; }
-function isoDate(d){ return d.toISOString().slice(0,10); }
+function parseDate(s){
+  if(typeof s !== 'string') return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if(!m) return null;
+  const d = new Date(+m[1], +m[2]-1, +m[3]); /* minuit LOCAL, jamais UTC */
+  return (d.getFullYear() === +m[1] && d.getMonth() === +m[2]-1 && d.getDate() === +m[3]) ? d : null;
+}
+/* Date locale AAAA-MM-JJ. NE JAMAIS utiliser toISOString() ici : en UTC+1
+   (Paris), minuit local tombe la veille en UTC, ce qui décalait toutes les
+   dates d'un jour, faisait rejeter des dates valides au chargement et
+   disparaître les dépenses. Bug corrigé en 1.2.1. */
+function isoDate(d){
+  const pad = n => String(n).padStart(2,'0');
+  return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate());
+}
+function todayIso(){ return isoDate(todayStart()); }
 function todayStart(){ const d = new Date(); d.setHours(0,0,0,0); return d; }
 /* Dou saisit la date de son DERNIER paiement ; l'app calcule la prochaine paie.
    Fréquences : hebdomadaire (7 j), quinzaine (14 j), mensuel (même jour du mois,
@@ -544,7 +579,7 @@ function addStep(date, frequency, steps){
     target.setDate(Math.min(anchorDay, lastDay));
     return target;
   }
-  return new Date(d.getTime() + steps * (frequency === 'weekly' ? 7 : 14) * DAY);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + steps * (frequency === 'weekly' ? 7 : 14)); /* jours calendaires, insensible aux changements d’heure */
 }
 /* Prochaine paie à partir d'une date de dernier paiement et d'une fréquence.
    Si le dernier paiement est dans le futur, c'est lui la prochaine paie. */
@@ -678,17 +713,26 @@ function renderNav(){
     b.onclick = () => { if(locked) return; tab = b.dataset.tab; showingSetup = false;
       render(); window.scrollTo({top:0}); });
 }
+function dataWarningHtml(){
+  return dataWarning ? '<div class="card warn-card" role="alert"><div class="label">Données</div>' +
+    '<p class="warn-text" style="margin-top:6px">'+esc(dataWarning)+'</p>' +
+    '<button class="cta ghost" id="dataWarningOk">J’ai compris</button></div>' : '';
+}
+function bindDataWarning(){
+  const b = document.getElementById('dataWarningOk');
+  if(b) b.onclick = () => { dataWarning = ''; render(); };
+}
 function render(){
   renderNav();
   document.getElementById('rateNote').textContent = rateNoteText();
   const main = document.getElementById('main');
   if(locked){ main.innerHTML = lockHtml(); bindLock(); return; }
-  if(showingSetup){ main.innerHTML = updateBannerHtml() + setupHtml(); bindUpdateBanner(); bindSetup(); return; }
-  if(tab==='home'){ main.innerHTML = updateBannerHtml() + homeHtml(); bindUpdateBanner(); bindHome(); }
-  else if(tab==='env'){ main.innerHTML = envHtml(); bindEnv(); }
-  else if(tab==='exp'){ main.innerHTML = expHtml(); bindExp(); }
-  else if(tab==='cur'){ main.innerHTML = curHtml(); bindCur(); }
-  else { main.innerHTML = setHtml(); bindSet(); }
+  if(showingSetup){ main.innerHTML = dataWarningHtml() + updateBannerHtml() + setupHtml(); bindDataWarning(); bindUpdateBanner(); bindSetup(); return; }
+  if(tab==='home'){ main.innerHTML = dataWarningHtml() + updateBannerHtml() + homeHtml(); bindDataWarning(); bindUpdateBanner(); bindHome(); }
+  else if(tab==='env'){ main.innerHTML = dataWarningHtml() + envHtml(); bindDataWarning(); bindEnv(); }
+  else if(tab==='exp'){ main.innerHTML = dataWarningHtml() + expHtml(); bindDataWarning(); bindExp(); }
+  else if(tab==='cur'){ main.innerHTML = dataWarningHtml() + curHtml(); bindDataWarning(); bindCur(); }
+  else { main.innerHTML = dataWarningHtml() + setHtml(); bindDataWarning(); bindSet(); }
 }
 /* Écran de verrouillage PIN / biométrie (optionnel, activé dans Réglages). */
 function lockHtml(){
@@ -957,11 +1001,12 @@ function homeHtml(){
   }
   const sum = budgetSummary(), p = sum.period;
   const nextStr = p.next.toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long'});
-  return '<div class="card hero'+(sum.left<0?' negative':'')+'">' +
-    '<div class="label">Tu peux dépenser, par jour</div>' +
-    '<div class="big">'+fmtBudget(sum.perDay)+'</div>' +
-    '<div class="sub">Il reste <b>'+fmtBudget(sum.left)+'</b> pour '+p.daysLeft+' jour'+(p.daysLeft>1?'s':'')+
-    ', jusqu’à ta prochaine paie ('+nextStr+'). Charges fixes et épargne déjà mises de côté.</div>' +
+  return '<div class="card hero reste-a-vivre'+(sum.left<0?' negative':'')+'">' +
+    '<div class="label">Reste à vivre</div>' +
+    '<div class="big">'+fmtBudget(sum.left)+'</div>' +
+    '<div class="sub">Soit <b>'+fmtBudget(sum.perDay)+' par jour</b> pendant '+p.daysLeft+' jour'+(p.daysLeft>1?'s':'')+
+    ', jusqu’à ta prochaine paie ('+nextStr+'). Paie moins épargne, charges fixes ' +
+    'et dépenses déjà faites : chaque dépense ajoutée fait baisser ce reste.</div>' +
     '<div class="calc-detail">'+esc(calcDetailText(sum))+'</div></div>' +
   '<div class="grid">' +
     '<button type="button" class="mini tappable" id="payCard" aria-label="Modifier le montant de la paie">' +
@@ -1021,9 +1066,13 @@ function expenseFormHtml(prefix, ed){
   '<label class="flabel">Devise de la dépense</label><select id="'+prefix+'Cur">'+currencyOptions(cur)+'</select>' +
   '<label class="flabel">Magasin / enseigne (optionnel)</label>' +
   '<input id="'+prefix+'Store" type="text" list="'+prefix+'StoreList" autocomplete="off" ' +
-  'placeholder="Ex. Carrefour" value="'+(ed?esc(ed.store||''):'')+'">' +
+  'placeholder="Ex. Carrefour, ou appuie sur un magasin ci-dessous" value="'+(ed?esc(ed.store||''):'')+'">' +
   '<datalist id="'+prefix+'StoreList">' +
     storeOptions().map(n=>'<option value="'+esc(n)+'"></option>').join('') + '</datalist>' +
+  '<div class="store-chips" role="group" aria-label="Choisir un magasin">' +
+    storeOptions().slice(0,18).map(n=>'<button type="button" class="store-chip'+
+      (ed && norm(ed.store||'')===norm(n)?' on':'')+'" data-store-chip="'+prefix+
+      '" data-store="'+esc(n)+'">'+esc(n)+'</button>').join('') + '</div>' +
   '<label class="flabel">Enveloppe</label><select id="'+prefix+'Env">' +
     state.envelopes.map(e=>'<option value="'+e.id+'"'+(ed&&ed.envelopeId===e.id?' selected':'')+'>'+esc(e.name)+'</option>').join('') +
     '<option value=""'+(ed&&!ed.envelopeId?' selected':'')+'>Sans enveloppe</option></select>' +
@@ -1031,6 +1080,34 @@ function expenseFormHtml(prefix, ed){
   '<label class="flabel">Note (optionnel)</label><input id="'+prefix+'Note" type="text" placeholder="Ex. courses au marché" value="'+(ed?esc(ed.note||''):'')+'">' +
   '<button class="cta" id="'+prefix+'Add">'+(ed?'Enregistrer la dépense':'Ajouter la dépense')+'</button>' +
   (ed ? '<button class="cta ghost" id="'+prefix+'Cancel">Annuler</button>' : '');
+}
+function bindStoreChips(prefix){
+  document.querySelectorAll('[data-store-chip="'+prefix+'"]').forEach(b => b.onclick = () => {
+    const input = document.getElementById(prefix+'Store');
+    if(input) input.value = b.dataset.store;
+    document.querySelectorAll('[data-store-chip="'+prefix+'"]').forEach(x =>
+      x.classList.toggle('on', x === b));
+  });
+}
+function expenseInCurrentPeriod(dateStr){
+  const d = parseDate(dateStr); if(!d) return false;
+  const p = periodInfo();
+  return d >= p.start && d < p.next;
+}
+/* Dépense hors période : on prévient clairement au lieu de la laisser
+   silencieusement hors du reste à vivre. Renvoie false si l'utilisateur
+   préfère corriger la date (le formulaire reste rempli). */
+function confirmExpensePeriod(e){
+  if(expenseInCurrentPeriod(e.date)) return true;
+  const p = periodInfo();
+  const fmt = d => d.toLocaleDateString('fr-FR',{day:'numeric',month:'long'});
+  const lastDay = new Date(p.next.getFullYear(), p.next.getMonth(), p.next.getDate()-1);
+  return confirm('Attention : cette dépense est datée du ' +
+    parseDate(e.date).toLocaleDateString('fr-FR') + ', hors de la période en cours ' +
+    '(du ' + fmt(p.start) + ' au ' + fmt(lastDay) + ').\n\n' +
+    'Elle sera gardée dans l’historique, mais elle ne sera pas déduite du reste à vivre ' +
+    'ni de son enveloppe pour cette période.\n\n' +
+    'OK = l’ajouter quand même. Annuler = corriger la date.');
 }
 function readExpenseForm(prefix){
   const amount = num(document.getElementById(prefix+'Amount').value);
@@ -1041,6 +1118,7 @@ function readExpenseForm(prefix){
   const storeEl = document.getElementById(prefix+'Store');
   const store = storeEl ? storeEl.value.trim() : '';
   if(amount <= 0){ toast('Entre un montant'); return null; }
+  if(!validIsoDate(date)){ toast('Date invalide : vérifie le jour choisi'); return null; }
   return {amount, currency, envelopeId, date, note, store, converted: toBudget(amount, currency)};
 }
 function bindHome(){
@@ -1068,11 +1146,13 @@ function bindHome(){
     }
     render();
   };
+  bindStoreChips('q');
   document.getElementById('qAdd').onclick = () => {
     const e = readExpenseForm('q'); if(!e) return;
+    if(!confirmExpensePeriod(e)) return;
     state.expenses.unshift(Object.assign({id:uid()}, e)); save(); render();
     toast('Dépense ajoutée : ' + fmtCur(e.amount, e.currency) +
-          (e.currency !== state.settings.budgetCurrency ? ' ('+fmtBudget(e.converted)+')' : ''));
+          ' — reste à vivre ' + fmtBudget(budgetSummary().left));
   };
 }
 
@@ -1083,10 +1163,14 @@ function envelopeSpent(id){
 function envHtml(){
   const rows = state.envelopes.map(e => {
     const spent = envelopeSpent(e.id);
-    const pct = e.amount > 0 ? Math.min(100, spent/e.amount*100) : 0;
+    const pct = e.amount > 0 ? Math.min(100, spent/e.amount*100) : (spent > 0 ? 100 : 0);
+    const reste = e.amount > 0
+      ? 'Reste '+fmtBudget(e.amount-spent)
+      : (spent > 0 ? 'Dépensé '+fmtBudget(spent)+' · budget à définir (reste '+fmtBudget(-spent)+')'
+                   : 'Budget à définir');
     return '<div class="env"><div class="row"><b>'+esc(e.name)+'</b><span>'+fmtBudget(spent)+' / '+fmtBudget(e.amount)+'</span></div>' +
       '<div class="bar"><i class="'+(pct>85?'warn':'')+'" style="width:'+pct+'%"></i></div>' +
-      '<div class="row" style="margin-top:6px"><span class="muted">Reste '+fmtBudget(Math.max(0,e.amount-spent))+'</span>' +
+      '<div class="row" style="margin-top:6px"><span class="muted">'+reste+'</span>' +
       '<span class="item-actions"><button class="cta small ghost" data-edit-env="'+e.id+'">Modifier</button>' +
       '<button class="cta small danger" data-del-env="'+e.id+'">Supprimer</button></span></div></div>';
   }).join('');
@@ -1152,15 +1236,18 @@ function expHtml(){
     (rows || '<p class="muted">Aucune dépense enregistrée pour le moment.</p>') + '</div></div>';
 }
 function bindExp(){
+  bindStoreChips('e');
   document.getElementById('eAdd').onclick = () => {
     const e = readExpenseForm('e'); if(!e) return;
+    if(!confirmExpensePeriod(e)) return;
     if(editing.expense){
       const old = state.expenses.find(x=>x.id===editing.expense);
       if(old) Object.assign(old, e);
       editing.expense = null; toast('Dépense modifiée');
     } else {
       state.expenses.unshift(Object.assign({id:uid()}, e));
-      toast('Dépense ajoutée : ' + fmtCur(e.amount, e.currency));
+      toast('Dépense ajoutée : ' + fmtCur(e.amount, e.currency) +
+            ' — reste à vivre ' + fmtBudget(budgetSummary().left));
     }
     save(); render();
   };
@@ -1543,10 +1630,13 @@ function bindSet(){
     if(!file) return;
     if(file.size > 2 * 1024 * 1024){ toast('Fichier trop gros : ce n’est pas une sauvegarde DouBudget'); return; }
     file.text().then(txt => {
-      const clean = sanitizeBackup(JSON.parse(txt));
+      const report = {};
+      const clean = sanitizeBackup(JSON.parse(txt), report);
       if(!clean) throw new Error('format');
       if(!confirm('Remplacer toutes les données actuelles par cette sauvegarde ? ' +
-          'Ton code PIN, lui, ne change pas.')) return;
+          'Ton code PIN, lui, ne change pas.' +
+          (report.dropped > 0 ? '\n\nAttention : ' + report.dropped +
+            ' élément(s) illisible(s) de ce fichier seront écartés.' : ''))) return;
       state = clean;
       migrateState(state);
       save(); showingSetup = false; tab='home'; render(); toast('Sauvegarde importée ✓');
@@ -1614,6 +1704,7 @@ document.addEventListener('visibilitychange', () => {
 window.DouBudget = {convert, budgetSummary, periodInfo, billsPerPeriod, monthlyBillsTotal, calcDetailText,
   nextPaydayFrom, addStep, migrateState, usedStores, storeTotalsInPeriod, dzdRates,
   validateRatesPayload, sanitizeBackup, compareVersions, hashPin, verifyPin, setPin, clearPin,
+  isoDate, parseDate, validIsoDate, todayIso, expenseInCurrentPeriod, envelopeSpent,
   pinEnabled, biometricAvailable, checkForUpdate,
   get rates(){ return rates; }, get state(){ return state; },
   get updateInfo(){ return updateInfo; }, version: APP_VERSION};
