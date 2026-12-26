@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="DouBudget">
-<title>DouBudget — Budget multidevises</title>
+<title>DouBudget — Budget par période de paie</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="icon" href="icons/icon-192.png">
@@ -19,22 +19,14 @@
 <div class="phone">
   <header>
     <div class="logo">Dou<span>Budget</span></div>
-    <div class="badge" id="versionBadge">v1.2.1</div>
+    <div class="badge" id="versionBadge">v1.3.0</div>
   </header>
   <main id="main"></main>
-  <p class="note" id="rateNote"></p>
+  <p class="note" id="footerNote"></p>
 </div>
 
 <nav id="bottomNav"></nav>
 
-<div class="sheet" id="sheet">
-  <div class="sheetbox">
-    <div class="row"><h2 style="margin:0">Toutes les devises</h2>
-      <button class="pill" id="sheetClose">Fermer</button></div>
-    <input id="curSearch" type="search" placeholder="Chercher : dinar, dirham, DZD, Algérie, Sénégal…">
-    <div id="curList"></div>
-  </div>
-</div>
 <div class="toast" id="toast"></div>
 
 <script src="rates.js"></script>

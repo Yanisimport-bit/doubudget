@@ -1,7 +1,8 @@
 'use strict';
-/* DouBudget v1.2.1 — budget par période de paie, 166 devises, données 100 % locales.
+/* DouBudget v1.3.0 — budget par période de paie, monnaie choisie à la configuration
+   ou dans les Réglages (166 devises), données 100 % locales.
    Aucun compte, aucune publicité, aucune connexion bancaire. */
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 const STORE_KEY = 'doubudget.v1';
 const AFRICA = ['DZD','MAD','TND','LYD','EGP','MRU','XOF','XAF','NGN','GHS','KES','ETB','ZAR','AOA','BWP','BIF','CVE','KMF','CDF','DJF','ERN','GMD','GNF','LSL','LRD','MGA','MWK','MUR','MZN','NAD','RWF','STN','SCR','SLE','SOS','SSP','SDG','SZL','TZS','UGX','ZMW','ZWG'];
 const COUNTRIES = {DZD:'Algérie',MAD:'Maroc',TND:'Tunisie',LYD:'Libye',EGP:'Égypte',MRU:'Mauritanie',
@@ -14,7 +15,6 @@ const COUNTRIES = {DZD:'Algérie',MAD:'Maroc',TND:'Tunisie',LYD:'Libye',EGP:'Ég
  SZL:'Eswatini',TZS:'Tanzanie',UGX:'Ouganda',ZMW:'Zambie',ZWG:'Zimbabwe',EUR:'France Europe euro',
  USD:'États-Unis dollar',GBP:'Royaume-Uni livre',CHF:'Suisse',CAD:'Canada',TRY:'Turquie',SAR:'Arabie saoudite',
  AED:'Émirats Dubaï',QAR:'Qatar',KWD:'Koweït',CNY:'Chine yuan',JPY:'Japon yen',INR:'Inde roupie'};
-const FAV = ['EUR','DZD','MAD','TND','XOF','USD','GBP'];
 const DAY = 86400000;
 const FREQUENCIES = [['weekly','Hebdomadaire'],['biweekly','Quinzaine'],['monthly','Mensuel']];
 const BILL_CATALOG = ['Loyer','Charges de copropriété','Électricité','Gaz','Eau','Internet / Box',
@@ -36,9 +36,11 @@ let rates = Object.assign({}, window.BUNDLED_RATES || {EUR:1});
 let ratesInfo = {date: window.BUNDLED_RATES_DATE || '', source:'taux embarqués (hors ligne)'};
 let state = loadState();
 let tab = 'home';
-let editing = {bill:null, envelope:null, expense:null};
+let editing = {bill:null, envelope:null, expense:null, payment:null};
 let simResult = '', simSub = '';
 let setupFrequency = 'biweekly';
+let setupPayMode = 'fixed';
+let showPayForm = false; /* formulaire « J’ai reçu ma paie » sur l’accueil */
 let setupBills = null; /* [{name, amount}] pendant l'assistant de configuration */
 let setupDraft = {}; /* valeurs saisies, conservées quand on ajoute/enlève une charge */
 let showingSetup = false; /* l'assistant est un écran parmi d'autres, jamais un blocage */
@@ -55,10 +57,10 @@ const APK_URL = 'https://github.com/Yanisimport-bit/doubudget/releases/latest/do
 
 function defaultState(){
   return {configured:false, setupSkipped:false,
-    settings:{income:0, frequency:'biweekly', lastPayday:'', savings:0,
-      budgetCurrency:'EUR', displayCurrency:'EUR',
+    settings:{income:0, frequency:'biweekly', payMode:'fixed', lastPayday:'', savings:0,
+      budgetCurrency:'EUR',
       dzdMode:'official', dzdManualRate:0, square:Object.assign({}, SQUARE_DEFAULT)},
-    bills:[], envelopes:[], expenses:[], ratesCache:null};
+    bills:[], envelopes:[], expenses:[], payments:[], ratesCache:null};
 }
 /* Migration v1.0.x -> v1.1 : periodDays/nextPayday deviennent frequency/lastPayday,
    sans perdre aucune donnée. */
@@ -73,10 +75,14 @@ function migrateState(s){
     if(next) st.lastPayday = isoDate(addStep(next, st.frequency, -1));
   }
   if(!st.dzdMode) st.dzdMode = 'official';
-  /* v1.1 : plus de pastilles devises sur l'accueil, l'accueil est dans la devise
-     du budget. Réinitialisation unique de l'affichage (le choix reste possible
-     ensuite dans l'onglet Devises). */
-  if(!st.displayReset11){ st.displayCurrency = st.budgetCurrency || 'EUR'; st.displayReset11 = true; }
+  /* v1.3 : paie fixe ou variable. Les existants restent en fixe par défaut ;
+     l'historique des paies réellement reçues démarre vide. */
+  if(!['fixed','variable'].includes(st.payMode)) st.payMode = 'fixed';
+  if(!Array.isArray(s.payments)) s.payments = [];
+  /* v1.3 : plus d'onglet Devises ni de devise d'affichage séparée. Tout le
+     budget vit dans sa monnaie, choisie à la configuration ou dans Réglages.
+     L'ancien réglage d'affichage est simplement retiré, sans toucher aux montants. */
+  delete st.displayCurrency; delete st.displayReset11;
   if(!st.square || !(st.square.buy > 0)) st.square = Object.assign({}, SQUARE_DEFAULT);
   delete st.periodDays; delete st.nextPayday;
   return s;
@@ -179,13 +185,12 @@ function sanitizeBackup(data, report){
     income: safeNum(st.income, 0, 1e9) ?? 0,
     frequency: freq,
     lastPayday: validIsoDate(st.lastPayday) ? st.lastPayday : '',
+    payMode: ['fixed','variable'].includes(st.payMode) ? st.payMode : 'fixed',
     savings: safeNum(st.savings, 0, 1e9) ?? 0,
     budgetCurrency: validCurrencyCode(st.budgetCurrency) ? st.budgetCurrency : 'EUR',
-    displayCurrency: validCurrencyCode(st.displayCurrency) ? st.displayCurrency : 'EUR',
     dzdMode: ['official','square','manual'].includes(st.dzdMode) ? st.dzdMode : 'official',
     dzdManualRate: safeNum(st.dzdManualRate, 0, 1e6) ?? 0,
-    square: Object.assign({}, SQUARE_DEFAULT),
-    displayReset11: true
+    square: Object.assign({}, SQUARE_DEFAULT)
   };
   if(isPlainObject(st.square)){
     const buy = safeNum(st.square.buy, 1, 1e6), sell = safeNum(st.square.sell, 1, 1e6);
@@ -219,9 +224,15 @@ function sanitizeBackup(data, report){
       envelopeId: envIds.has(e.envelopeId) ? e.envelopeId : '',
       date: e.date, note: safeStr(e.note, 300), store: safeStr(e.store, 120)};
   });
+  const payments = cleanList(data.payments, 1000, pay => {
+    if(!isPlainObject(pay)) return null;
+    const amount = safeNum(pay.amount, 0, 1e9);
+    if(amount === null || amount <= 0 || !validIsoDate(pay.date)) return null;
+    return {id: safeId(pay.id), amount, date: pay.date, note: safeStr(pay.note, 300)};
+  });
   return {configured: data.configured === true || settings.income > 0,
     setupSkipped: data.setupSkipped === true,
-    settings, bills, envelopes, expenses, ratesCache: null};
+    settings, bills, envelopes, expenses, payments, ratesCache: null};
 }
 
 /* ---------- Verrouillage : PIN optionnel + biométrie optionnelle ---------- */
@@ -543,11 +554,9 @@ function convert(amount, from, to){
   if(!rates[from] || !rates[to]) return 0;
   return fromEur(toEur(amount, from), to);
 }
-function fmtBudget(amountInBudget){ /* montant en devise du budget -> devise d'affichage */
-  return fmtCur(convert(amountInBudget, state.settings.budgetCurrency, state.settings.displayCurrency),
-                state.settings.displayCurrency);
+function fmtBudget(amountInBudget){ /* toujours la monnaie du budget, sans conversion d'affichage */
+  return fmtCur(amountInBudget, state.settings.budgetCurrency);
 }
-function toBudget(amount, currency){ return convert(amount, currency, state.settings.budgetCurrency); }
 
 /* ---------- Période de paie ---------- */
 function parseDate(s){
@@ -619,6 +628,60 @@ function frequencyLabel(f){
   const found = FREQUENCIES.find(([id]) => id === f);
   return found ? found[1].toLowerCase() : 'quinzaine';
 }
+/* Paies réellement reçues dans la période en cours. En mode variable, leur
+   total remplace le montant habituel ; sans aucune réception saisie pour la
+   période, le budget utilise le montant habituel, libellé « estimé ». */
+function paymentsInPeriod(p){
+  p = p || periodInfo();
+  return (state.payments || []).filter(pay => {
+    const d = parseDate(pay.date); return d && d >= p.start && d < p.next;
+  });
+}
+function incomeInfo(p){
+  const s = state.settings;
+  const expected = s.income || 0;
+  if(s.payMode !== 'variable')
+    return {used:expected, expected, received:0, estimated:false, diff:0, count:0};
+  const list = paymentsInPeriod(p);
+  const received = list.reduce((a,pay)=>a+(+pay.amount||0),0);
+  if(list.length && received > 0)
+    return {used:received, expected, received, estimated:false,
+            diff:received-expected, count:list.length};
+  return {used:expected, expected, received:0, estimated:true, diff:0, count:0};
+}
+function incomeDiffText(info){
+  info = info || incomeInfo();
+  if(state.settings.payMode !== 'variable') return '';
+  if(info.estimated)
+    return 'Paie estimée : ' + fmtBudget(info.expected) +
+      ' (montant habituel). Dès que tu saisis la paie réellement reçue, ' +
+      'le reste à vivre sera recalculé sur le montant réel.';
+  const base = 'Paie reçue : ' + fmtBudget(info.received) +
+    (info.count > 1 ? ' en ' + info.count + ' versements' : '');
+  if(Math.abs(info.diff) < 0.005) return base + ', comme d’habitude.';
+  return base + ', soit ' + fmtBudget(Math.abs(info.diff)) +
+    (info.diff < 0 ? ' de moins' : ' de plus') +
+    ' que d’habitude (' + fmtBudget(info.expected) + ').';
+}
+/* Enregistre une paie reçue. La première réception d'une période démarre la
+   période à sa date (l'ancre lastPayday suit) ; les versements suivants dans
+   la même période s'additionnent sans déplacer la période. */
+function recordPayment(amount, dateStr, note){
+  const pay = {id:uid(), amount, date:dateStr, note:note || ''};
+  const p = periodInfo();
+  const existing = paymentsInPeriod(p);
+  const d = parseDate(dateStr);
+  const anchor = parseDate(state.settings.lastPayday);
+  if(d && !(existing.length && d >= p.start && d < p.next)){
+    if(!anchor || d > anchor) state.settings.lastPayday = dateStr;
+    else if(d < p.start && d >= addStep(p.start, p.frequency, -1) && !existing.length)
+      state.settings.lastPayday = dateStr; /* reçue en avance sur la période estimée */
+  }
+  state.payments = state.payments || [];
+  state.payments.unshift(pay);
+  save();
+  return pay;
+}
 function expensesInPeriod(){
   const p = periodInfo();
   return state.expenses.filter(e => {
@@ -633,55 +696,65 @@ function billsPerPeriod(){
 }
 function budgetSummary(){
   const s = state.settings, p = periodInfo();
+  const income = incomeInfo(p);
   const spent = expensesInPeriod().reduce((a,e)=>a+(+e.converted||0),0);
   const fixed = billsPerPeriod();
-  const left = (s.income||0) - (s.savings||0) - fixed - spent;
+  const left = income.used - (s.savings||0) - fixed - spent;
   const perDay = left / p.daysLeft;
   const projectedSpend = p.elapsed > 0 ? spent / p.elapsed * p.periodDays : spent;
-  const forecast = (s.income||0) - (s.savings||0) - fixed - projectedSpend;
-  return {spent, fixed, left, perDay, forecast, period:p};
+  const forecast = income.used - (s.savings||0) - fixed - projectedSpend;
+  return {spent, fixed, left, perDay, forecast, period:p, income};
 }
 
-/* Détail du calcul en toutes lettres, dans la devise d'affichage.
+/* Détail du calcul en toutes lettres, dans la monnaie du budget.
    Ex. « 1 200 € de paie − 100 € d'épargne − 300 € de charges − 50 € dépensé = 750 € » */
 function calcDetailText(sum){
   sum = sum || budgetSummary();
-  return fmtBudget(state.settings.income||0) + ' de paie − ' +
+  const payLabel = state.settings.payMode === 'variable'
+    ? (sum.income.estimated ? ' de paie estimée − ' : ' de paie reçue − ')
+    : ' de paie − ';
+  return fmtBudget(sum.income.used) + payLabel +
     fmtBudget(state.settings.savings||0) + ' d’épargne − ' +
     fmtBudget(sum.fixed) + ' de charges − ' +
     fmtBudget(sum.spent) + ' dépensé = ' + fmtBudget(sum.left);
 }
 
-/* ---------- Taux en ligne ---------- */
-function refreshRates(){
+/* ---------- Taux en ligne (uniquement pour changer de monnaie) ---------- */
+/* Aucun appel réseau au quotidien : les taux ne servent qu'au moment où
+   l'utilisateur change la monnaie du budget dans les Réglages. Le reste du
+   temps, l'app fonctionne avec les taux embarqués/derniers connus, sans
+   rien inventer. Réponse aberrante = rejetée, dernier taux connu conservé. */
+async function refreshRates(){
   const ctrl = ('AbortController' in window) ? new AbortController() : null;
   const timer = ctrl ? setTimeout(()=>ctrl.abort(), 8000) : null;
-  fetch('https://open.er-api.com/v6/latest/EUR', ctrl ? {signal:ctrl.signal} : {})
-    .then(r => r.json())
-    .then(d => {
-      if(timer) clearTimeout(timer);
-      const v = validateRatesPayload(d);
-      if(v){
-        rates = v.rates;
-        ratesInfo = {date: v.date || isoDate(new Date()), source:'ExchangeRate-API (en ligne)'};
-        state.ratesCache = {rates:v.rates, date:ratesInfo.date, source:ratesInfo.source};
-        save(); render();
-      } /* réponse aberrante : rejetée, dernier taux connu conservé */
-    })
-    .catch(()=>{ if(timer) clearTimeout(timer); /* on garde le dernier taux connu, sans rien inventer */ });
+  try{
+    const r = await fetch('https://open.er-api.com/v6/latest/EUR',
+      ctrl ? {signal:ctrl.signal} : {});
+    const v = validateRatesPayload(await r.json());
+    if(!v) return false;
+    rates = v.rates;
+    ratesInfo = {date: v.date || isoDate(new Date()), source:'ExchangeRate-API (en ligne)'};
+    state.ratesCache = {rates:v.rates, date:ratesInfo.date, source:ratesInfo.source};
+    save();
+    return true;
+  }catch(e){ return false; }
+  finally{ if(timer) clearTimeout(timer); }
 }
-function rateNoteText(){
-  const d = ratesInfo.date ? new Date(ratesInfo.date+'T00:00:00').toLocaleDateString('fr-FR') : 'date inconnue';
-  const dz = state.settings.dzdMode === 'square' ? 'Dinar algérien au taux Square (parallèle), indicatif. '
-    : state.settings.dzdMode === 'manual' ? 'Dinar algérien à ton taux personnel. ' : '';
-  return dz + 'Taux indicatifs du ' + d + ' — ' + ratesInfo.source + '. ' +
-    Object.keys(rates).length + ' devises. Les banques et bureaux de change appliquent leur propre marge. ' +
+function ratesDateText(){
+  return ratesInfo.date
+    ? new Date(ratesInfo.date+'T00:00:00').toLocaleDateString('fr-FR')
+    : 'date inconnue';
+}
+function footerNoteText(){
+  return 'Budget en ' + state.settings.budgetCurrency + ' — ' + nameOf(state.settings.budgetCurrency) +
+    '. La monnaie se choisit à la configuration et se change uniquement dans Réglages. ' +
     'Données 100 % locales sur cet appareil : aucun compte, aucune publicité, aucune connexion bancaire.';
 }
 
 /* ---------- Interface ---------- */
 const TABS = [['home','⌂','Accueil'],['env','▦','Enveloppes'],['exp','✎','Dépenses'],
-              ['cur','◎','Devises'],['set','⚙','Réglages']];
+              ['set','⚙','Réglages']];
+function norm(s){ return String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''); }
 function toast(msg){
   const t = document.getElementById('toast');
   t.textContent = msg; t.style.display = 'block';
@@ -702,10 +775,6 @@ function readCurrencyPicker(id, fallback){
   const code = el ? String(el.value).trim().slice(0,3).toUpperCase() : '';
   return rates[code] ? code : fallback;
 }
-function currencyOptions(selected){
-  return Object.keys(rates).sort().map(c =>
-    '<option value="'+c+'"'+(c===selected?' selected':'')+'>'+c+' — '+esc(nameOf(c))+'</option>').join('');
-}
 function renderNav(){
   document.getElementById('bottomNav').innerHTML = TABS.map(([id,ic,lab]) =>
     '<button data-tab="'+id+'" class="'+(tab===id?'on':'')+'"><span class="ic">'+ic+'</span>'+lab+'</button>').join('');
@@ -724,14 +793,13 @@ function bindDataWarning(){
 }
 function render(){
   renderNav();
-  document.getElementById('rateNote').textContent = rateNoteText();
+  document.getElementById('footerNote').textContent = footerNoteText();
   const main = document.getElementById('main');
   if(locked){ main.innerHTML = lockHtml(); bindLock(); return; }
   if(showingSetup){ main.innerHTML = dataWarningHtml() + updateBannerHtml() + setupHtml(); bindDataWarning(); bindUpdateBanner(); bindSetup(); return; }
   if(tab==='home'){ main.innerHTML = dataWarningHtml() + updateBannerHtml() + homeHtml(); bindDataWarning(); bindUpdateBanner(); bindHome(); }
   else if(tab==='env'){ main.innerHTML = dataWarningHtml() + envHtml(); bindDataWarning(); bindEnv(); }
   else if(tab==='exp'){ main.innerHTML = dataWarningHtml() + expHtml(); bindDataWarning(); bindExp(); }
-  else if(tab==='cur'){ main.innerHTML = dataWarningHtml() + curHtml(); bindDataWarning(); bindCur(); }
   else { main.innerHTML = dataWarningHtml() + setHtml(); bindDataWarning(); bindSet(); }
 }
 /* Écran de verrouillage PIN / biométrie (optionnel, activé dans Réglages). */
@@ -804,6 +872,62 @@ function bindFrequencyButtons(idPrefix, onPick){
     };
   });
 }
+function payModeButtonsHtml(idPrefix, current){
+  return '<div class="segmented" role="group" aria-label="Type de paie">' +
+    [['fixed','Paie fixe'],['variable','Paie variable']].map(([id,lab]) =>
+      '<button type="button" class="seg'+(id===current?' on':'')+'" data-paymode="'+id+'" id="'+idPrefix+id+'">'+lab+'</button>').join('') +
+    '</div>';
+}
+function bindPayModeButtons(idPrefix, onPick){
+  ['fixed','variable'].forEach(id => {
+    const b = document.getElementById(idPrefix+id);
+    if(b) b.onclick = () => {
+      ['fixed','variable'].forEach(other => {
+        const el = document.getElementById(idPrefix+other);
+        if(el) el.classList.toggle('on', other === id);
+      });
+      onPick(id);
+    };
+  });
+}
+/* Formulaire « J’ai reçu ma paie » : montant réel + date de réception.
+   Utilisé sur l’accueil et dans les Réglages (historique modifiable là-bas). */
+function payFormHtml(prefix, ed){
+  const today = isoDate(todayStart());
+  return '<label class="flabel">Montant réellement reçu ('+esc(state.settings.budgetCurrency)+')</label>' +
+    '<input id="'+prefix+'PayAmount" type="number" inputmode="decimal" placeholder="Montant reçu" value="'+(ed?ed.amount:'')+'">' +
+    '<label class="flabel">Date de réception</label>' +
+    '<input id="'+prefix+'PayDate" type="date" value="'+esc(ed?ed.date:today)+'">' +
+    '<button type="button" class="cta" id="'+prefix+'PaySave">' +
+      (ed ? 'Enregistrer la paie reçue' : 'J’ai reçu ma paie') + '</button>' +
+    (ed ? '<button type="button" class="cta ghost" id="'+prefix+'PayCancel">Annuler</button>' : '');
+}
+function bindPayForm(prefix){
+  const btn = document.getElementById(prefix+'PaySave');
+  if(!btn) return;
+  btn.onclick = () => {
+    const amount = num(document.getElementById(prefix+'PayAmount').value);
+    const date = document.getElementById(prefix+'PayDate').value || isoDate(todayStart());
+    if(amount <= 0){ toast('Entre le montant réellement reçu'); return; }
+    if(!validIsoDate(date)){ toast('Date invalide : vérifie le jour choisi'); return; }
+    if(editing.payment){
+      const old = (state.payments||[]).find(x=>x.id===editing.payment);
+      if(old){
+        const wasAnchor = state.settings.lastPayday === old.date;
+        old.amount = amount; old.date = date;
+        if(wasAnchor) state.settings.lastPayday = date;
+      }
+      editing.payment = null; save(); render(); toast('Paie reçue modifiée');
+      return;
+    }
+    recordPayment(amount, date);
+    showPayForm = false; render();
+    toast('Paie reçue enregistrée : ' + fmtBudget(amount) +
+      ' — reste à vivre ' + fmtBudget(budgetSummary().left));
+  };
+  const cancel = document.getElementById(prefix+'PayCancel');
+  if(cancel) cancel.onclick = () => { editing.payment = null; render(); };
+}
 function billCatalogOptions(excludeNames){
   const taken = (excludeNames||[]).map(n => norm(n));
   return BILL_CATALOG.filter(n => !taken.includes(norm(n)))
@@ -825,22 +949,27 @@ function loadSetupDraft(){
       setupBills = d.bills.slice(0,50).map(b => ({name: safeStr(b && b.name,120) || 'Charge',
         amount: safeStr(b && b.amount, 32)}));
     if(['weekly','biweekly','monthly'].includes(d.frequency)) setupFrequency = d.frequency;
+    if(['fixed','variable'].includes(d.payMode)) setupPayMode = d.payMode;
   }catch(e){}
 }
 function persistSetupDraft(){
   try{ localStorage.setItem(SETUP_DRAFT_KEY, JSON.stringify(
-    {draft: setupDraft, bills: setupBills, frequency: setupFrequency})); }catch(e){}
+    {draft: setupDraft, bills: setupBills, frequency: setupFrequency, payMode: setupPayMode})); }catch(e){}
 }
 function setupHtml(){
   if(!setupBills){ loadSetupDraft(); }
   if(!setupBills) setupBills = SETUP_BILLS_DEFAULT.map(name => ({name, amount:''}));
   const today = isoDate(todayStart());
   return '<h2>Bienvenue dans DouBudget</h2>' +
-  '<p class="setup-intro">Ton budget par période de paie, dans toutes les devises du monde. ' +
+  '<p class="setup-intro">Ton budget par période de paie, dans la monnaie de ton choix parmi toutes celles du monde. ' +
   'Réponds à ces quelques questions : tout reste sur ton téléphone, sans compte et sans publicité.</p>' +
   '<div class="card">' +
    '<label class="flabel">Ta monnaie (celle de ton budget)</label>' + currencyPickerHtml('suCur', setupDraft.suCur || 'EUR') +
-  '<label class="flabel">Combien tu reçois à chaque paie ?</label><input id="suIncome" type="number" inputmode="decimal" placeholder="Ex. 1200" value="'+esc(setupDraft.suIncome||'')+'">' +
+  '<label class="flabel">Ta paie est fixe ou variable ?</label>' + payModeButtonsHtml('suPayMode-', setupPayMode) +
+  '<p class="muted" style="margin:4px 2px 0">Variable : le montant change d’une paie à l’autre. ' +
+  'Tu donneras le montant habituel, puis à chaque paie tu saisiras le montant réellement reçu ' +
+  'et le budget se recalculera dessus.</p>' +
+  '<label class="flabel">Montant habituel à chaque paie</label><input id="suIncome" type="number" inputmode="decimal" placeholder="Ex. 1200" value="'+esc(setupDraft.suIncome||'')+'">' +
   '<label class="flabel">Tu es payé comment ?</label>' + frequencyButtonsHtml('suFreq-', setupFrequency) +
   '<label class="flabel">Date de ton dernier paiement</label><input id="suLast" type="date" value="'+esc(setupDraft.suLast || today)+'">' +
   '<p class="muted" style="margin:4px 2px 0">Donne juste la date du dernier paiement reçu : ' +
@@ -902,7 +1031,7 @@ function setupValues(){
   const periodDays = period ? Math.max(1, Math.round((period.next-period.start)/DAY)) : 14;
   const fixedPerPeriod = frequency === 'monthly' ? monthly
     : monthly * 12 * (frequency === 'weekly' ? 7 : 14) / 365;
-  return {cur:readCurrencyPicker('suCur', setupDraft.suCur || 'EUR'),
+  return {cur:readCurrencyPicker('suCur', setupDraft.suCur || 'EUR'), payMode:setupPayMode,
     income:num(document.getElementById('suIncome').value), frequency, last,
     next: period ? period.next : null, periodDays,
     savings:Math.max(0,num(document.getElementById('suSavings').value)),
@@ -915,7 +1044,7 @@ function updateSetupRecap(){
   const left = v.income - v.savings - v.fixedPerPeriod;
   const nextStr = v.next ? v.next.toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long'}) : '—';
   el.innerHTML =
-    '<div class="kv"><span>Paie</span><b>'+f(v.income)+' · '+frequencyLabel(v.frequency)+'</b></div>' +
+    '<div class="kv"><span>Paie '+(v.payMode==='variable'?'variable, habituellement':'fixe')+'</span><b>'+f(v.income)+' · '+frequencyLabel(v.frequency)+'</b></div>' +
     '<div class="kv"><span>Prochaine paie (calculée)</span><b>'+nextStr+'</b></div>' +
     '<div class="kv"><span>Épargne protégée</span><b>'+f(v.savings)+' par période</b></div>' +
     '<div class="kv"><span>Charges fixes</span><b>'+f(v.monthly)+' / mois</b></div>' +
@@ -942,6 +1071,7 @@ function addSetupBill(name){
 }
 function bindSetup(){
   bindFrequencyButtons('suFreq-', id => { setupFrequency = id; updateSetupRecap(); });
+  bindPayModeButtons('suPayMode-', id => { setupPayMode = id; updateSetupRecap(); });
   document.querySelectorAll('#main input, #main select').forEach(el => {
     el.addEventListener('input', updateSetupRecap);
     el.addEventListener('change', updateSetupRecap);
@@ -966,12 +1096,11 @@ function bindSetup(){
     const v = setupValues();
     if(v.income <= 0){ toast('Entre le montant de ta paie pour commencer'); return; }
     if(!v.last){ toast('Donne la date de ton dernier paiement'); return; }
-    state.settings = {income:v.income, frequency:v.frequency, lastPayday:v.last,
-      savings:v.savings, budgetCurrency:v.cur, displayCurrency:v.cur,
+    state.settings = {income:v.income, frequency:v.frequency, payMode:v.payMode, lastPayday:v.last,
+      savings:v.savings, budgetCurrency:v.cur,
       dzdMode: state.settings.dzdMode || 'official',
       dzdManualRate: state.settings.dzdManualRate || 0,
-      square: state.settings.square || Object.assign({}, SQUARE_DEFAULT),
-      displayReset11: true};
+      square: state.settings.square || Object.assign({}, SQUARE_DEFAULT)};
     state.bills = setupBills
       .map(b => ({id:uid(), name:b.name, amount:Math.max(0,num(b.amount)), day:1}))
       .filter(b => b.amount > 0);
@@ -996,7 +1125,7 @@ function homeHtml(){
     'dans les onglets et configurer plus tard.</div>' +
     '<button class="cta" id="homeSetupBtn" style="margin-top:16px">Configurer mon budget</button></div>' +
     '<div class="card"><div class="label">En attendant</div>' +
-    '<p class="muted" style="margin:8px 0 0">Les onglets Enveloppes, Dépenses, Devises et Réglages ' +
+    '<p class="muted" style="margin:8px 0 0">Les onglets Enveloppes, Dépenses et Réglages ' +
     'fonctionnent déjà. Aucun chiffre n’est inventé : le reste par jour apparaîtra dès que ta paie sera saisie.</p></div>';
   }
   const sum = budgetSummary(), p = sum.period;
@@ -1007,12 +1136,22 @@ function homeHtml(){
     '<div class="sub">Soit <b>'+fmtBudget(sum.perDay)+' par jour</b> pendant '+p.daysLeft+' jour'+(p.daysLeft>1?'s':'')+
     ', jusqu’à ta prochaine paie ('+nextStr+'). Paie moins épargne, charges fixes ' +
     'et dépenses déjà faites : chaque dépense ajoutée fait baisser ce reste.</div>' +
+    (incomeDiffText(sum.income) ? '<div class="sub" style="margin-top:8px">'+esc(incomeDiffText(sum.income))+'</div>' : '') +
     '<div class="calc-detail">'+esc(calcDetailText(sum))+'</div></div>' +
+  (s.payMode === 'variable'
+    ? '<div class="card"><div class="label">Paie variable</div>' +
+      (showPayForm ? payFormHtml('h')
+        : '<button type="button" class="cta" id="homePayBtn">J’ai reçu ma paie</button>' +
+          '<p class="muted">Saisis le montant réellement reçu : la période démarre à la date ' +
+          'de réception et le reste à vivre se recalcule sur le montant réel. ' +
+          'Plusieurs versements dans la même période s’additionnent.</p>') + '</div>'
+    : '') +
   '<div class="grid">' +
     '<button type="button" class="mini tappable" id="payCard" aria-label="Modifier le montant de la paie">' +
-      '<span class="row"><span class="label">Paie · '+frequencyLabel(p.frequency)+'</span>' +
+      '<span class="row"><span class="label">Paie '+(s.payMode==='variable'
+        ? (sum.income.estimated ? 'estimée' : 'reçue') : 'fixe')+' · '+frequencyLabel(p.frequency)+'</span>' +
       '<span class="edit-hint">Modifier ›</span></span>' +
-      '<span class="v">'+fmtBudget(s.income)+'</span></button>' +
+      '<span class="v">'+fmtBudget(sum.income.used)+'</span></button>' +
     '<div class="mini"><div class="label">Épargne protégée</div><div class="v">'+fmtBudget(s.savings)+'</div></div>' +
     '<div class="mini"><div class="label">Charges fixes / période</div><div class="v">'+fmtBudget(sum.fixed)+'</div>' +
       '<div class="muted">'+fmtBudget(monthlyBillsTotal())+' par mois</div></div>' +
@@ -1024,7 +1163,7 @@ function homeHtml(){
       ? 'Tu finirais la période dans le vert, épargne intacte.'
       : 'Attention : à ce rythme, il manquerait '+fmtBudget(-sum.forecast)+' en fin de période.')+'</div></div>' +
   '<h2>Je peux me le permettre ?</h2><div class="card">' +
-    '<div class="muted">Prix de l’achat, en '+esc(s.displayCurrency)+'</div>' +
+    '<div class="muted">Prix de l’achat, en '+esc(s.budgetCurrency)+'</div>' +
     '<input id="simAmount" type="number" inputmode="decimal" placeholder="Ex. 50">' +
     '<button class="cta" id="simBtn">Vérifier</button>' +
     (simResult ? '<div class="result">'+esc(simResult)+'</div><div class="sub" style="text-align:center">'+esc(simSub)+'</div>' : '') +
@@ -1061,9 +1200,17 @@ function storeTotalsInPeriod(){
 }
 function expenseFormHtml(prefix, ed){
   const today = isoDate(todayStart());
-  const cur = ed ? ed.currency : state.settings.displayCurrency;
-  return '<input id="'+prefix+'Amount" type="number" inputmode="decimal" placeholder="Montant" value="'+(ed?ed.amount:'')+'">' +
-  '<label class="flabel">Devise de la dépense</label><select id="'+prefix+'Cur">'+currencyOptions(cur)+'</select>' +
+  const budgetCur = state.settings.budgetCurrency;
+  /* Ancienne dépense en devise étrangère : on affiche son montant converti
+     dans la monnaie du budget. Si l'utilisateur enregistre sans changer ce
+     montant, l'original est conservé tel quel (voir readExpenseForm). */
+  const foreign = ed && ed.currency && ed.currency !== budgetCur;
+  const shownAmount = ed ? (foreign ? ed.converted : ed.amount) : '';
+  return '<label class="flabel">Montant ('+esc(budgetCur)+')</label>' +
+  '<input id="'+prefix+'Amount" type="number" inputmode="decimal" placeholder="Montant" value="'+shownAmount+'">' +
+  (foreign ? '<p class="muted">Ancienne dépense en '+esc(ed.currency)+' ('+
+    fmtCur(ed.amount, ed.currency)+') : le montant ci-dessus est sa valeur en '+
+    esc(budgetCur)+'. Si tu ne le changes pas, l’original est conservé.</p>' : '') +
   '<label class="flabel">Magasin / enseigne (optionnel)</label>' +
   '<input id="'+prefix+'Store" type="text" list="'+prefix+'StoreList" autocomplete="off" ' +
   'placeholder="Ex. Carrefour, ou appuie sur un magasin ci-dessous" value="'+(ed?esc(ed.store||''):'')+'">' +
@@ -1109,9 +1256,9 @@ function confirmExpensePeriod(e){
     'ni de son enveloppe pour cette période.\n\n' +
     'OK = l’ajouter quand même. Annuler = corriger la date.');
 }
-function readExpenseForm(prefix){
+function readExpenseForm(prefix, ed){
   const amount = num(document.getElementById(prefix+'Amount').value);
-  const currency = document.getElementById(prefix+'Cur').value;
+  const budgetCur = state.settings.budgetCurrency;
   const envelopeId = document.getElementById(prefix+'Env').value;
   const date = document.getElementById(prefix+'Date').value || isoDate(todayStart());
   const note = document.getElementById(prefix+'Note').value.trim();
@@ -1119,7 +1266,14 @@ function readExpenseForm(prefix){
   const store = storeEl ? storeEl.value.trim() : '';
   if(amount <= 0){ toast('Entre un montant'); return null; }
   if(!validIsoDate(date)){ toast('Date invalide : vérifie le jour choisi'); return null; }
-  return {amount, currency, envelopeId, date, note, store, converted: toBudget(amount, currency)};
+  /* Ancienne dépense étrangère modifiée sans changer le montant converti :
+     on garde montant/devise/converti d'origine, aucune double conversion.
+     Montant changé = nouvelle dépense dans la monnaie du budget. */
+  if(ed && ed.currency && ed.currency !== budgetCur &&
+     Math.abs(amount - (+ed.converted || 0)) < 0.005)
+    return {amount:ed.amount, currency:ed.currency, envelopeId, date, note, store,
+            converted:ed.converted};
+  return {amount, currency:budgetCur, envelopeId, date, note, store, converted:amount};
 }
 function bindHome(){
   const setupBtn = document.getElementById('homeSetupBtn');
@@ -1133,7 +1287,7 @@ function bindHome(){
     const a = num(document.getElementById('simAmount').value);
     if(a <= 0){ toast('Entre le prix de l’achat'); return; }
     const sum = budgetSummary();
-    const cost = toBudget(a, state.settings.displayCurrency);
+    const cost = a;
     const leftAfter = sum.left - cost;
     if(leftAfter >= 0){
       simResult = 'Oui, c’est possible ✓';
@@ -1146,12 +1300,15 @@ function bindHome(){
     }
     render();
   };
+  const homePayBtn = document.getElementById('homePayBtn');
+  if(homePayBtn) homePayBtn.onclick = () => { showPayForm = true; render(); };
+  bindPayForm('h');
   bindStoreChips('q');
   document.getElementById('qAdd').onclick = () => {
     const e = readExpenseForm('q'); if(!e) return;
     if(!confirmExpensePeriod(e)) return;
     state.expenses.unshift(Object.assign({id:uid()}, e)); save(); render();
-    toast('Dépense ajoutée : ' + fmtCur(e.amount, e.currency) +
+    toast('Dépense ajoutée : ' + fmtBudget(e.converted) +
           ' — reste à vivre ' + fmtBudget(budgetSummary().left));
   };
 }
@@ -1216,8 +1373,9 @@ function envName(id){
 function expHtml(){
   const list = [...state.expenses].sort((a,b)=> b.date.localeCompare(a.date));
   const rows = list.map(e =>
-    '<div><span><b>'+fmtCur(e.amount, e.currency)+'</b>' +
-    (e.currency !== state.settings.budgetCurrency ? ' <span class="muted">('+fmtBudget(e.converted)+')</span>' : '') +
+    '<div><span><b>'+fmtBudget(e.converted)+'</b>' +
+    (e.currency && e.currency !== state.settings.budgetCurrency
+      ? ' <span class="muted">(ancienne dépense : '+fmtCur(e.amount, e.currency)+')</span>' : '') +
     '<br><span class="muted">'+(e.store ? '<b>'+esc(e.store)+'</b> · ' : '')+esc(envName(e.envelopeId))+' · '+
     new Date(e.date+'T00:00:00').toLocaleDateString('fr-FR')+
     (e.note ? ' · '+esc(e.note) : '')+'</span></span>' +
@@ -1238,15 +1396,15 @@ function expHtml(){
 function bindExp(){
   bindStoreChips('e');
   document.getElementById('eAdd').onclick = () => {
-    const e = readExpenseForm('e'); if(!e) return;
+    const old = editing.expense ? state.expenses.find(x=>x.id===editing.expense) : null;
+    const e = readExpenseForm('e', old); if(!e) return;
     if(!confirmExpensePeriod(e)) return;
     if(editing.expense){
-      const old = state.expenses.find(x=>x.id===editing.expense);
       if(old) Object.assign(old, e);
       editing.expense = null; toast('Dépense modifiée');
     } else {
       state.expenses.unshift(Object.assign({id:uid()}, e));
-      toast('Dépense ajoutée : ' + fmtCur(e.amount, e.currency) +
+      toast('Dépense ajoutée : ' + fmtBudget(e.converted) +
             ' — reste à vivre ' + fmtBudget(budgetSummary().left));
     }
     save(); render();
@@ -1262,14 +1420,16 @@ function bindExp(){
   });
 }
 
-/* ----- Devises / convertisseur ----- */
-function dzdCardHtml(){
+/* ----- Dinar algérien : réglage discret, dans Réglages uniquement -----
+   Il n'y a plus d'écran convertisseur. Ce choix ne sert qu'au moment de
+   changer la monnaie du budget entre euro et dinar algérien : taux officiel,
+   taux Square (parallèle) ou taux personnel. Le réglage de Dou est conservé. */
+function dzdDetailHtml(){
   const st = state.settings, sq = st.square || SQUARE_DEFAULT;
   const official = rates.DZD ? fmtCur(rates.DZD,'DZD') : '—';
   const sqDate = sq.date ? new Date(sq.date+'T00:00:00').toLocaleDateString('fr-FR') : '';
-  let detail = '';
   if(st.dzdMode === 'square'){
-    detail = '<div class="kv"><span>Achat (tu vends tes euros)</span><b>1 € = '+fmtCur(sq.buy,'DZD')+'</b></div>' +
+    return '<div class="kv"><span>Achat (tu vends tes euros)</span><b>1 € = '+fmtCur(sq.buy,'DZD')+'</b></div>' +
       '<div class="kv"><span>Vente (tu achètes des euros)</span><b>1 € = '+fmtCur(sq.sell,'DZD')+'</b></div>' +
       '<p class="muted">Taux Square relevé le '+sqDate+' — '+esc(sq.source||'')+'. ' +
       'Indicatif : il varie selon le lieu et le moment. Ce n’est pas un taux P2P/USDT.</p>' +
@@ -1277,71 +1437,32 @@ function dzdCardHtml(){
       '<input id="sqBuy" type="number" inputmode="decimal" value="'+sq.buy+'">' +
       '<label class="flabel">Corriger le taux de vente (DZD pour 1 €)</label>' +
       '<input id="sqSell" type="number" inputmode="decimal" value="'+sq.sell+'">' +
-      '<button class="cta ghost" id="sqSave">Enregistrer mon taux Square</button>' +
+      '<button type="button" class="cta ghost" id="sqSave">Enregistrer mon taux Square</button>' +
       '<a class="cta ghost link-btn" href="'+esc(sq.url||SQUARE_DEFAULT.url)+'" target="_blank" rel="noopener noreferrer">Voir le taux du jour</a>';
-  } else if(st.dzdMode === 'manual'){
-    detail = '<label class="flabel">Mon taux (DZD pour 1 €)</label>' +
-      '<input id="dzdManual" type="number" inputmode="decimal" placeholder="Ex. 278" value="'+(st.dzdManualRate||'')+'">' +
-      '<button class="cta ghost" id="dzdManualSave">Enregistrer mon taux</button>' +
-      '<p class="muted">Ton taux personnel, gardé sur cet appareil, utilisé pour toutes les conversions euro ↔ dinar.</p>';
-  } else {
-    detail = '<p class="muted">Taux officiel actuel : 1 € = '+official+'. ' +
-      'En Algérie, les échanges entre particuliers se font surtout au marché parallèle (Square), ' +
-      'avec un taux très différent : choisis « Taux Square » si c’est celui que tu utilises.</p>';
   }
-  return '<h2>Dinar algérien : quel taux ?</h2><div class="card">' +
+  if(st.dzdMode === 'manual'){
+    return '<label class="flabel">Mon taux (DZD pour 1 €)</label>' +
+      '<input id="dzdManual" type="number" inputmode="decimal" placeholder="Ex. 278" value="'+(st.dzdManualRate||'')+'">' +
+      '<button type="button" class="cta ghost" id="dzdManualSave">Enregistrer mon taux</button>' +
+      '<p class="muted">Ton taux personnel, gardé sur cet appareil. Il servira si tu changes ' +
+      'la monnaie du budget entre euro et dinar algérien.</p>';
+  }
+  return '<p class="muted">Taux officiel actuel : 1 € = '+official+' (taux du '+ratesDateText()+'). ' +
+    'En Algérie, les échanges entre particuliers se font surtout au marché parallèle (Square), ' +
+    'avec un taux très différent : choisis « Taux Square » si c’est celui que tu utilises ' +
+    'quand tu changes entre euro et dinar.</p>';
+}
+function dzdSettingsHtml(){
+  const st = state.settings;
+  const relevant = st.budgetCurrency === 'EUR' || st.budgetCurrency === 'DZD';
+  return '<div id="dzdSettings"'+(relevant ? '' : ' style="display:none"')+'>' +
+    '<label class="flabel">Dinar algérien, si tu changes entre euro et dinar</label>' +
     '<div class="segmented" role="group" aria-label="Taux du dinar algérien">' +
     [['official','Taux officiel'],['square','Taux Square'],['manual','Mon taux']].map(([id,lab]) =>
       '<button type="button" class="seg'+(st.dzdMode===id?' on':'')+'" data-dzd-mode="'+id+'">'+lab+'</button>').join('') +
-    '</div>' + detail + '</div>';
+    '</div><div id="dzdDetail">' + dzdDetailHtml() + '</div></div>';
 }
-function curHtml(){
-  const quick = ['DZD','MAD','TND','XOF','XAF','NGN','EGP','USD','GBP'].filter(c=>rates[c]);
-  return dzdCardHtml() +
-  '<h2>Convertisseur mondial</h2><div class="card">' +
-    '<input id="convAmount" type="number" inputmode="decimal" value="100">' +
-    '<div class="conv"><select id="convFrom">'+currencyOptions('EUR')+'</select>' +
-    '<button class="swap" id="convSwap" aria-label="Inverser">⇄</button>' +
-    '<select id="convTo">'+currencyOptions('DZD')+'</select></div>' +
-    '<div class="result" id="convResult"></div>' +
-    '<div class="sub" id="convRate" style="text-align:center"></div></div>' +
-  '<div class="card"><div class="label">Repères rapides · 100 '+esc(state.settings.budgetCurrency)+'</div><div class="list">' +
-    quick.map(c=>'<div><span>'+c+' — '+esc(nameOf(c))+'</span><b>'+
-      fmtCur(convert(100, state.settings.budgetCurrency, c), c)+'</b></div>').join('') +
-  '</div></div>' +
-  '<h2>Afficher mon budget dans une autre devise</h2><div class="card">' +
-  '<label class="flabel">Devise d’affichage</label>' +
-  '<select id="displayCur">'+currencyOptions(state.settings.displayCurrency)+'</select>' +
-  '<button class="cta ghost" id="curAll">Choisir parmi les '+Object.keys(rates).length+' devises (Afrique d’abord)</button>' +
-  '<p class="muted">Par défaut, ton budget s’affiche dans sa propre devise ('+
-    esc(state.settings.budgetCurrency)+'). Change ici seulement si tu veux le voir converti, ' +
-    'par exemple en dinars au taux Square. La devise du budget elle-même se change dans Réglages.</p></div>';
-}
-function bindCur(){
-  const upd = () => {
-    const a = num(document.getElementById('convAmount').value);
-    const f = document.getElementById('convFrom').value, t = document.getElementById('convTo').value;
-    document.getElementById('convResult').textContent =
-      fmtCur(a,f) + ' = ' + fmtCur(convert(a,f,t), t);
-    document.getElementById('convRate').textContent =
-      '1 ' + f + ' = ' + fmtCur(convert(1,f,t), t);
-  };
-  ['convAmount','convFrom','convTo'].forEach(id =>
-    document.getElementById(id).addEventListener('input', upd));
-  document.getElementById('convSwap').onclick = () => {
-    const f = document.getElementById('convFrom'), t = document.getElementById('convTo');
-    const v = f.value; f.value = t.value; t.value = v; upd();
-  };
-  document.getElementById('curAll').onclick = openSheet;
-  document.getElementById('displayCur').onchange = ev => {
-    state.settings.displayCurrency = ev.target.value; save(); render();
-    toast('Budget affiché en ' + ev.target.value + ' — ' + nameOf(ev.target.value));
-  };
-  document.querySelectorAll('[data-dzd-mode]').forEach(b => b.onclick = () => {
-    state.settings.dzdMode = b.dataset.dzdMode; save(); render();
-    toast(b.dataset.dzdMode === 'square' ? 'Dinar au taux Square (parallèle)'
-      : b.dataset.dzdMode === 'manual' ? 'Dinar à ton taux personnel' : 'Dinar au taux officiel');
-  });
+function bindDzdDetail(){
   const sqSave = document.getElementById('sqSave');
   if(sqSave) sqSave.onclick = () => {
     const buy = num(document.getElementById('sqBuy').value);
@@ -1349,41 +1470,69 @@ function bindCur(){
     if(buy <= 0 || sell <= 0){ toast('Entre un taux d’achat et un taux de vente'); return; }
     state.settings.square = {buy, sell, date: isoDate(todayStart()),
       source:'Taux saisi par Dou', url:(state.settings.square||{}).url || SQUARE_DEFAULT.url};
-    save(); render(); toast('Taux Square enregistré : achat '+buy+' / vente '+sell);
+    save(); toast('Taux Square enregistré : achat '+buy+' / vente '+sell);
   };
   const manualSave = document.getElementById('dzdManualSave');
   if(manualSave) manualSave.onclick = () => {
     const v = num(document.getElementById('dzdManual').value);
     if(v <= 0){ toast('Entre ton taux en dinars pour 1 €'); return; }
-    state.settings.dzdManualRate = v; save(); render();
+    state.settings.dzdManualRate = v; save();
     toast('Ton taux est enregistré : 1 € = '+v+' DZD');
   };
-  upd();
+}
+function bindDzdSettings(){
+  document.querySelectorAll('[data-dzd-mode]').forEach(b => b.onclick = () => {
+    state.settings.dzdMode = b.dataset.dzdMode; save();
+    document.querySelectorAll('[data-dzd-mode]').forEach(x =>
+      x.classList.toggle('on', x === b));
+    const detail = document.getElementById('dzdDetail');
+    if(detail){ detail.innerHTML = dzdDetailHtml(); bindDzdDetail(); }
+    toast(b.dataset.dzdMode === 'square' ? 'Dinar au taux Square (parallèle)'
+      : b.dataset.dzdMode === 'manual' ? 'Dinar à ton taux personnel' : 'Dinar au taux officiel');
+  });
+  bindDzdDetail();
+  /* Le bloc n'apparaît que si la monnaie actuelle ou celle choisie dans le
+     menu est l'euro ou le dinar algérien. */
+  const picker = document.getElementById('setCur');
+  const box = document.getElementById('dzdSettings');
+  if(picker && box){
+    const toggle = () => {
+      const picked = readCurrencyPicker('setCur', state.settings.budgetCurrency);
+      const relevant = ['EUR','DZD'].includes(state.settings.budgetCurrency) ||
+        ['EUR','DZD'].includes(picked);
+      box.style.display = relevant ? '' : 'none';
+    };
+    picker.addEventListener('input', toggle);
+    picker.addEventListener('change', toggle);
+  }
 }
 
-/* ----- Sélecteur de devises (Afrique d'abord) ----- */
-function norm(s){ return String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''); }
-function openSheet(){ document.getElementById('sheet').classList.add('on'); renderCurrencies(); }
-function closeSheet(){ document.getElementById('sheet').classList.remove('on'); }
-function curButton(c){
-  return '<button class="cur" data-pick="'+c+'"><span><b>'+c+'</b><small>'+esc(nameOf(c))+
-    (COUNTRIES[c] ? ' · '+esc(COUNTRIES[c].split(' ')[0]) : '')+'</small></span>' +
-    '<span>1 '+esc(state.settings.budgetCurrency)+' = '+
-    fmtCur(convert(1, state.settings.budgetCurrency, c), c)+'</span></button>';
-}
-function renderCurrencies(){
-  const q = norm(document.getElementById('curSearch').value || '');
-  const match = c => !q || norm(c+' '+nameOf(c)+' '+(COUNTRIES[c]||'')).includes(q);
-  const af = AFRICA.filter(c => rates[c] && match(c));
-  const world = Object.keys(rates).sort().filter(c => !AFRICA.includes(c) && match(c));
-  document.getElementById('curList').innerHTML =
-    (af.length ? '<div class="group">Afrique ('+af.length+')</div>' + af.map(curButton).join('') : '') +
-    (world.length ? '<div class="group">Reste du monde ('+world.length+')</div>' + world.map(curButton).join('') : '') +
-    (!af.length && !world.length ? '<p class="muted">Aucune devise trouvée.</p>' : '');
-  document.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => {
-    state.settings.displayCurrency = b.dataset.pick; save(); closeSheet(); render();
-    toast('Budget affiché en ' + b.dataset.pick + ' — ' + nameOf(b.dataset.pick));
-  });
+/* Historique des paies reçues (Réglages) : saisie, modification, suppression.
+   En mode fixe, la section explique simplement comment passer en variable. */
+function payHistoryHtml(){
+  const s = state.settings;
+  if(s.payMode !== 'variable'){
+    return '<h2>Paies reçues</h2><div class="card">' +
+      '<p class="muted" style="margin-top:0">Ta paie est en mode fixe : le budget utilise ' +
+      'le montant habituel ci-dessus. Si ton salaire change d’une paie à l’autre, choisis ' +
+      '« Paie variable » ci-dessus puis enregistre : tu pourras alors saisir chaque montant ' +
+      'réellement reçu et le budget se recalculera dessus.</p></div>';
+  }
+  const ed = editing.payment ? (state.payments||[]).find(x=>x.id===editing.payment) : null;
+  const list = [...(state.payments||[])].sort((a,b)=> b.date.localeCompare(a.date));
+  const rows = list.map(pay =>
+    '<div><span><b>'+fmtBudget(pay.amount)+'</b><br><span class="muted">reçue le '+
+    new Date(pay.date+'T00:00:00').toLocaleDateString('fr-FR')+
+    (pay.note ? ' · '+esc(pay.note) : '')+'</span></span>' +
+    '<span class="item-actions"><button class="cta small ghost" data-edit-pay="'+pay.id+'">Modifier</button>' +
+    '<button class="cta small danger" data-del-pay="'+pay.id+'">Supprimer</button></span></div>').join('');
+  const info = incomeInfo();
+  return '<h2>Paies reçues</h2><div class="card">' +
+    (incomeDiffText(info) ? '<p class="muted" style="margin-top:0">'+esc(incomeDiffText(info))+'</p>' : '') +
+    payFormHtml('s', ed) +
+    '<div class="list" style="margin-top:10px">' +
+    (rows || '<p class="muted">Aucune paie reçue saisie pour le moment : le budget utilise ' +
+      'le montant habituel, libellé « estimé ».</p>') + '</div></div>';
 }
 
 /* ----- Réglages : paie, charges fixes, sauvegarde ----- */
@@ -1397,14 +1546,18 @@ function setHtml(){
   const ed = editing.bill ? state.bills.find(b=>b.id===editing.bill) : null;
   return '<h2>Ma paie et mon épargne</h2><div class="card">' +
      '<label class="flabel">Monnaie du budget</label>' + currencyPickerHtml('setCur', s.budgetCurrency) +
-    '<label class="flabel">Montant de chaque paie</label><input id="setIncome" type="number" inputmode="decimal" value="'+s.income+'">' +
+    '<label class="flabel">Ta paie est fixe ou variable ?</label>' + payModeButtonsHtml('setPayMode-', s.payMode) +
+    '<label class="flabel">Montant habituel à chaque paie</label><input id="setIncome" type="number" inputmode="decimal" value="'+s.income+'">' +
     '<label class="flabel">Tu es payé comment ?</label>' + frequencyButtonsHtml('setFreq-', s.frequency) +
     '<label class="flabel">Date de ton dernier paiement</label><input id="setLast" type="date" value="'+esc(s.lastPayday)+'">' +
     '<p class="muted" style="margin:4px 2px 0">Prochaine paie calculée : <b id="setNextComputed">' +
       periodInfo().next.toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long'})+'</b></p>' +
     '<label class="flabel">Épargne protégée par période</label><input id="setSavings" type="number" inputmode="decimal" value="'+s.savings+'">' +
     '<button class="cta" id="setSave">Enregistrer</button>' +
-    '<p class="muted">Changer la monnaie du budget convertit tous les montants enregistrés au taux du moment, avec une confirmation avant. Rien n’est effacé.</p></div>' +
+    '<p class="muted">Changer la monnaie du budget convertit tous les montants enregistrés au taux du moment, avec une confirmation avant. Rien n’est effacé.</p>' +
+    dzdSettingsHtml() + '</div>' +
+
+  payHistoryHtml() +
 
   '<h2>Charges fixes mensuelles</h2><div class="card"><div class="list">' +
     (billRows || '<p class="muted">Aucune charge fixe enregistrée.</p>') + '</div>' +
@@ -1494,6 +1647,7 @@ function download(filename, content, type){
   setTimeout(()=>URL.revokeObjectURL(url), 4000);
 }
 let setFrequency = null;
+let setPayMode = null;
 
 function validPinFormat(pin){ return /^\d{4,12}$/.test(String(pin||'')); }
 async function bindSecuritySettings(){
@@ -1544,6 +1698,7 @@ async function bindSecuritySettings(){
 }
 function bindSet(){
   setFrequency = state.settings.frequency;
+  setPayMode = state.settings.payMode;
   const resume = document.getElementById('resumeSetup');
   if(resume) resume.onclick = () => { showingSetup = true; render(); window.scrollTo({top:0}); };
   const checkBtn = document.getElementById('setCheckUpdate');
@@ -1551,6 +1706,7 @@ function bindSet(){
   const doBtn = document.getElementById('setDoUpdate');
   if(doBtn) doBtn.onclick = () => applyUpdate();
   bindSecuritySettings();
+  bindDzdSettings();
   const updateNextComputed = () => {
     const last = parseDate(document.getElementById('setLast').value);
     const el = document.getElementById('setNextComputed');
@@ -1558,6 +1714,20 @@ function bindSet(){
       .toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long'});
   };
   bindFrequencyButtons('setFreq-', id => { setFrequency = id; updateNextComputed(); });
+  bindPayModeButtons('setPayMode-', id => { setPayMode = id; });
+  bindPayForm('s');
+  document.querySelectorAll('[data-edit-pay]').forEach(b => b.onclick = () => {
+    editing.payment = b.dataset.editPay; render(); window.scrollTo({top:0});
+  });
+  document.querySelectorAll('[data-del-pay]').forEach(b => b.onclick = () => {
+    const pay = (state.payments||[]).find(x=>x.id===b.dataset.delPay);
+    if(pay && confirm('Supprimer cette paie reçue de '+fmtBudget(pay.amount)+' ? ' +
+        'Si c’était la seule de la période, le budget repassera sur le montant habituel estimé.')){
+      state.payments = state.payments.filter(x=>x.id!==pay.id);
+      if(editing.payment === pay.id) editing.payment = null;
+      save(); render(); toast('Paie reçue supprimée');
+    }
+  });
   document.getElementById('setLast').addEventListener('change', updateNextComputed);
   document.getElementById('billAddCatalog').onclick = () => {
     const name = document.getElementById('billCatalog').value;
@@ -1571,27 +1741,43 @@ function bindSet(){
     if(amount){ amount.focus(); amount.scrollIntoView({block:'center'}); }
     toast('« '+name+' » ajoutée : saisis son montant');
   };
-  document.getElementById('setSave').onclick = () => {
+  document.getElementById('setSave').onclick = async () => {
     const s = state.settings;
     const newCur = readCurrencyPicker('setCur', s.budgetCurrency);
-    if(newCur !== s.budgetCurrency &&
-       !confirm('Changer la monnaie du budget de '+s.budgetCurrency+' vers '+newCur+' ?\n\n' +
-         'Tous tes montants enregistrés (paie, épargne, charges, enveloppes, dépenses) ' +
-         'seront convertis au taux du moment. Tes données ne sont pas effacées.')){
-      render(); return;
-    }
+    const enteredIncome = Math.max(0, num(document.getElementById('setIncome').value));
+    const enteredSavings = Math.max(0, num(document.getElementById('setSavings').value));
     if(newCur !== s.budgetCurrency){
+      /* Seul moment où les taux en ligne sont demandés. Si le réseau échoue,
+         on convertit au dernier taux connu, en le disant dans la confirmation. */
+      const fresh = await refreshRates();
+      const dzNote = (['EUR','DZD'].includes(s.budgetCurrency) && ['EUR','DZD'].includes(newCur) &&
+          s.dzdMode !== 'official')
+        ? '\n\nPour le dinar, ton réglage actuel sera utilisé (' +
+          (s.dzdMode === 'square' ? 'taux Square' : 'ton taux personnel') + ').' : '';
+      if(!confirm('Changer la monnaie du budget de '+s.budgetCurrency+' vers '+newCur+' ?\n\n' +
+         'Tous tes montants enregistrés (paie, épargne, charges, enveloppes, dépenses) ' +
+         'seront convertis au taux ' + (fresh ? 'du moment' : 'connu du ' + ratesDateText() +
+         ' (connexion indisponible)') + '. Tes données ne sont pas effacées.' + dzNote)){
+        render(); return;
+      }
       const conv = v => convert(v, s.budgetCurrency, newCur);
-      s.income = conv(s.income); s.savings = conv(s.savings);
+      /* Paie/épargne : si le champ n'a pas été retouché, on convertit
+         l'ancien montant ; s'il a été modifié, on le prend tel quel,
+         déjà exprimé dans la nouvelle monnaie. */
+      s.income = Math.abs(enteredIncome - s.income) < 0.005 ? conv(s.income) : enteredIncome;
+      s.savings = Math.abs(enteredSavings - s.savings) < 0.005 ? conv(s.savings) : enteredSavings;
       state.bills.forEach(b => b.amount = conv(b.amount));
       state.envelopes.forEach(e => e.amount = conv(e.amount));
       state.expenses.forEach(e => e.converted = convert(e.amount, e.currency, newCur));
-      s.budgetCurrency = newCur; s.displayCurrency = newCur;
+      (state.payments||[]).forEach(pay => pay.amount = conv(pay.amount));
+      s.budgetCurrency = newCur;
+    } else {
+      s.income = enteredIncome;
+      s.savings = enteredSavings;
     }
-    s.income = Math.max(0, num(document.getElementById('setIncome').value));
     s.frequency = setFrequency || s.frequency;
+    s.payMode = setPayMode || s.payMode;
     s.lastPayday = document.getElementById('setLast').value || s.lastPayday;
-    s.savings = Math.max(0, num(document.getElementById('setSavings').value));
     if(s.income > 0 && s.lastPayday){ state.configured = true; state.setupSkipped = false; }
     save(); render(); toast('Réglages enregistrés');
   };
@@ -1657,23 +1843,20 @@ function bindSet(){
       localStorage.removeItem(SECURITY_KEY);
       localStorage.removeItem(SETUP_DRAFT_KEY);
       security = loadSecurity();
-      state = defaultState(); editing = {bill:null, envelope:null, expense:null};
+      state = defaultState(); editing = {bill:null, envelope:null, expense:null, payment:null};
       setupBills = null; setupDraft = {};
       showingSetup = true; tab='home'; render(); toast('Tout est effacé. On recommence proprement.');
     }
   };
 }
 
-/* ---------- Démarrage : affichage immédiat, taux ensuite ---------- */
+/* ---------- Démarrage : affichage immédiat ---------- */
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION;
-document.getElementById('sheetClose').onclick = closeSheet;
-document.getElementById('sheet').addEventListener('click', e => { if(e.target.id==='sheet') closeSheet(); });
-document.getElementById('curSearch').addEventListener('input', renderCurrencies);
 locked = pinEnabled();
 showingSetup = !state.configured && !state.setupSkipped;
 loadPendingUpdate();
 render();
-refreshRates();
+/* Pas d'appel taux au démarrage : ils ne servent qu'au changement de monnaie. */
 checkForUpdate(false);
 if('serviceWorker' in navigator && /^https?:$/.test(location.protocol)){
   let swReloaded = false;
@@ -1705,6 +1888,7 @@ window.DouBudget = {convert, budgetSummary, periodInfo, billsPerPeriod, monthlyB
   nextPaydayFrom, addStep, migrateState, usedStores, storeTotalsInPeriod, dzdRates,
   validateRatesPayload, sanitizeBackup, compareVersions, hashPin, verifyPin, setPin, clearPin,
   isoDate, parseDate, validIsoDate, todayIso, expenseInCurrentPeriod, envelopeSpent,
-  pinEnabled, biometricAvailable, checkForUpdate,
+  pinEnabled, biometricAvailable, checkForUpdate, TABS, expenseFormHtml, readExpenseForm,
+  dzdSettingsHtml, setHtml, payHistoryHtml, refreshRates, incomeInfo, incomeDiffText, paymentsInPeriod, recordPayment,
   get rates(){ return rates; }, get state(){ return state; },
   get updateInfo(){ return updateInfo; }, version: APP_VERSION};
